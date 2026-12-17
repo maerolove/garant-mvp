@@ -55,7 +55,7 @@ import java.util.Map;
 public class MainActivity extends Activity {
 
     private static final String TAG = "GarantApp";
-    private static final String APP_VERSION = "1.0";
+    private static final String APP_VERSION = "1.1";
     private static final String ASSET_HOST = "appassets.androidplatform.net";
     private static final String ASSET_PREFIX = "/assets/www/";
     private static final String START_URL = "https://appassets.androidplatform.net/assets/www/index.html";

@@ -43,6 +43,11 @@ curl.exe -s http://127.0.0.1:8106/readyz
 | POST | `/documents/build` | сборка комплекта по `client_id`/`session_id` | Bearer `API_TOKEN` |
 | POST | `/documents/build-direct` | сборка ZIP по произвольным JSON `org`/`answers` (для APK), без записи в БД | Bearer `API_TOKEN` |
 | GET | `/documents/schema.svg` | SVG-схема инфраструктуры (`session_id`/`client_id`) | Bearer `API_TOKEN` |
+| GET | `/modules` | список 12 включаемых модулей (`enabled: true/false`) + слоган/as_of | нет |
+| GET | `/map` | карта требований 2027 (`map_2027.json` + `ok:true`), гейт модуля `map` | нет |
+| GET | `/laws` | реестр НПА (20 позиций), гейт модуля `laws` | нет |
+| GET | `/calendar` | календарь 2027 (15 дат) и чек-листы (7), гейт модуля `map` | нет |
+| POST | `/leads` | заявка менеджеру (≤4 КБ, без БД/логов), гейт модуля `manager` | нет |
 
 `API_TOKEN` (ENV): если задан — все `/profile/*` и `/documents/*` требуют `Authorization: Bearer <token>`
 (`hmac.compare_digest`), иначе 401. Пусто в dev — эндпоинты открыты (WARNING в лог). В prod `API_TOKEN`
@@ -89,6 +94,51 @@ CORS (`app/main.py`, `CORSMiddleware`): `allow_origins=["*"]`, `allow_methods=["
 `allow_headers=["Authorization","Content-Type"]`, `allow_credentials=False`, `max_age=600` — нужен для
 запросов из WebView (`Origin: https://appassets.androidplatform.net`) и локальной отладки в браузере.
 Bearer-токен — `API_TOKEN` из `.env`/`ENV`, в APK вшивается в `js/config.js` при сборке (`tools/build_web.py`).
+
+## Карта требований 2027, включаемые модули и заявки (C4)
+
+Контент карты — `app/content/map_2027.json` (единственный источник правды: 4 домена / 30 узлов,
+20 НПА, 15 дат календаря, 7 чек-листов, `meta.as_of`, `slogan` «Хочешь сделать хорошо — сделай сам!»);
+загружается в память в lifespan (`app/core/content.py`); при отсутствии/битом файле — WARN и
+`503 {"ok": false, "reason": "content_unavailable"}` (процесс не падает).
+
+**Включаемые модули** (`app/core/modules.py`, ENV `GARANT_MODULES`): `map`, `laws`, `docs`,
+`reporting`, `kii`, `audit`, `methodist`, `manager`, `bots`, `ai`, `arm`, `profile` (12, по умолчанию
+включены все). Синтаксис CSV: пусто/`all` → все включены; `none` → ни одного; можно `all,-docs`,
+`+manager`, `-profile`; регистр/пробелы нормализуются; неизвестные id игнорируются с WARN.
+Выключенный модуль отдаёт `503 {"ok": false, "reason": "module_disabled"}`:
+`docs` гейтит `/documents/schema.svg`, `/documents/build`, `/documents/build-direct`;
+`profile` — `/profile/*`. Всегда доступны `/healthz`, `/readyz`, `/webhook/*`, `/legal/*`,
+`/d/{token}`, `/e/{token}`, а также `/modules` (сам список модулей).
+
+| Метод | Путь | Ответ (200) |
+|---|---|---|
+| GET | `/modules` | `{"ok":true,"slogan":"...","as_of":"2026-12-17","modules":[{"id","title","description","enabled"}]}` (`Cache-Control: no-store`) |
+| GET | `/map` | `{"ok":true, ...map_2027.json}` (`Cache-Control: public, max-age=300`), гейт `map` |
+| GET | `/laws` | `{"ok":true,"as_of":"...","disclaimer":"...","laws":[...]}` , гейт `laws` |
+| GET | `/calendar` | `{"ok":true,"as_of":"...","calendar":[...],"checklists":[...]}` , гейт `map` |
+
+```bash
+curl -s http://127.0.0.1:8106/modules
+curl -s http://127.0.0.1:8106/map | head -c 400
+curl -s http://127.0.0.1:8106/laws
+curl -s http://127.0.0.1:8106/calendar
+```
+
+**Заявка менеджеру `POST /leads`** (гейт `manager`, без Bearer, тело ≤4 КБ, ничего не пишется в БД
+и в логи — только `topic_len`, `has_contact`, `delivered`, `channel`): поля `topic` (≤100),
+`message` (≤1000), `contact` (≤200), `name` (≤100), `org` (≤200); нужно непустое `message` ИЛИ
+`contact` (иначе 400 `empty_lead`). Ошибки: 400 `invalid_json`/`invalid_body`/`empty_lead`,
+413 `too_big`, 429 `rate_limited` (in-memory ≤30 заявок за 1 ч на процесс), 503 `module_disabled`.
+Если заданы `LEADS_CHANNEL=max|tg` и `LEADS_CHAT_ID` и клиент канала есть в `app.state`
+(`max_client` / `tg_client`), текст заявки отправляется в этот чат → `{"ok":true,"delivered":true}`;
+иначе (или при ошибке отправки — WARN без текста) →
+`{"ok":true,"delivered":false,"fallback":"bot","bot_links":{"max":"https://max.ru/se15235291_bot","tg":"https://t.me/Frdogarantbot"}}`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8106/leads -H "Content-Type: application/json" \
+  -d '{"topic":"КИИ-2027","message":"Нужна консультация по переходу","contact":"@ivan","name":"Иван","org":"ООО Ромашка"}'
+```
 
 ## Команды в чате (MAX и Telegram — один код `channels/channel_flow.py`)
 
@@ -245,3 +295,67 @@ cd android; gradle assembleDebug --no-daemon
 
 Точка входа API для приложения за nginx: `/garant-api/` → `http://127.0.0.1:8106/`, статика APK:
 `/garant-app/` → `/var/www/html/garant-app/`.
+
+## Интерактивная карта требований и включаемые модули (v1.1)
+
+Слоган продукта: **«Хочешь сделать хорошо — сделай сам!»**
+
+Карта требований — единый навигатор по четырём доменам: **152-ФЗ · КИИ-2027 · гос отчётность и бухгалтерия ·
+консалтинг и аудит**. Контент: `app/content/map_2027.json` (актуально на 17.12.2026: 4 домена, 30 узлов,
+20 НПА с реквизитами и источниками, 15 дат календаря 2027, 7 чек-листов; исследование —
+`vaib/garant_mvp/MAP_RESEARCH_2026-12-17.md`). Ключевые даты КИИ: ПП РФ от 14.11.2026 № 1522 — переход
+значимых объектов на российское ПО с 01.12.2026, базово до 01.09.2028; до 01.02.2027 — копия плана перехода;
+до 01.03.2027 — первый годовой отчёт и показатели Кзи/Узи (приказ ФСТЭК № 220); с 01.01.2027 — правило
+«5 лет со дня внесения в реестр» для новых значимых объектов.
+
+### Включаемые модули (`GARANT_MODULES`)
+Стек на своём сервере разворачивается целиком, а модули включаются/выключаются ENV-переменной:
+
+| Модуль | Что закрывает |
+|---|---|
+| `map` | `GET /map`, `GET /calendar` (карта, календарь, чек-листы) |
+| `laws` | `GET /laws` (реестр НПА) |
+| `docs` | `/documents/build`, `/documents/build-direct`, `/documents/schema.svg` (конструктор D01–D11) |
+| `reporting` | домен «Гос отчётность» в приложении |
+| `kii` / `audit` | домены «КИИ-2027» и «Консалтинг и аудит» в приложении |
+| `methodist` | уроки/гайды/FAQ в приложении |
+| `manager` | `POST /leads` (заявка менеджеру) |
+| `bots` | ссылки на чат-ботов MAX/Telegram |
+| `ai` | ИИ-помощник в боте |
+| `arm` | «Документы на АРМ» (чек-лист и локальный список рабочих мест) |
+| `profile` | `/profile/*` (портируемый профиль `garant-profile/2`) |
+
+Синтаксис: пусто или `all` — включены все 12; `none` — выключены все; CSV: `all,-docs`, `map,laws,docs`;
+можно `+manager`/`-profile`. Неизвестные id игнорируются с WARN. Выключенный модуль отвечает
+`503 {"ok": false, "reason": "module_disabled"}` (или скрывается в приложении). Всегда доступны:
+`/healthz`, `/readyz`, `/d/{token}`, `/e/{token}`, `/webhook/*`, `/legal/*`, `/modules`.
+
+### Публичные эндпоинты карты и интеграций (без Bearer, без записи в БД)
+| Метод | Путь | Ответ |
+|---|---|---|
+| GET | `/modules` | `{ok, slogan, as_of, modules:[{id,title,description,enabled}]}` |
+| GET | `/map` | `{ok, meta, slogan, laws, domains, calendar_2027, checklists}` (`Cache-Control: public, max-age=300`) |
+| GET | `/laws` | `{ok, as_of, disclaimer, laws}` |
+| GET | `/calendar` | `{ok, as_of, calendar, checklists}` |
+| POST | `/leads` | `{topic, message, contact?, name?, org?}` (≤4 КБ) → `{ok, delivered:true}` либо `{ok:true, delivered:false, fallback:"bot", bot_links:{max,tg}}` |
+
+`POST /leads` — заявка менеджеру: **контакт не сохраняется в БД и не пишется в логи** (в лог только
+`topic_len/has_contact/delivered/channel`). Если на сервере заданы `LEADS_CHANNEL=max|tg` и `LEADS_CHAT_ID`,
+заявка пересылается в указанный чат через бота; иначе приложение предлагает написать боту MAX/Telegram.
+Рейт-лимит: 30 заявок в час на процесс (429 + `Retry-After`). Остальные переменные: `MAP_CONTENT_PATH`
+(путь к JSON карты), `GARANT_MODULES`.
+
+### Приложение (APK v1.1)
+Табы: **Карта · Документы · Отчётность · Методист · Ещё**.
+- **Карта** — интерактивный SVG-граф (4 домена, 30 узлов): pan/zoom, фильтры доменов, поиск, «только важные»;
+  тап по узлу — шторка «Что это / Кого касается / Когда / Что сделать / Риски / Документы / НПА»; статусы
+  «В работу / Сделано» (localStorage `garant.map.v1`), прогресс по доменам.
+- **Документы** — хаб: конструктор комплекта (`/wizard`), каталог D01–D11, «Документы на АРМ» (чек-лист +
+  локальный список рабочих мест, только технические данные).
+- **Отчётность** — календарь 2027 (15 дат, отметки «учтено») и 7 чек-листов с прогрессом.
+- **Методист** — уроки (10 + мини-квиз), реестр законов (20 НПА, поиск, ссылки на источники), гайды и FAQ.
+- **Ещё** — менеджер (форма → `POST /leads`), чат-боты MAX/Telegram, модули сервера (скрывают выключенное),
+  о программе, сброс данных.
+
+Контент карты в приложении — `android/web/js/map-data.js` (генерируется из `app/content/map_2027.json`);
+при наличии сети приложение получает `/modules` и `/map`/`/leads` с сервера, офлайн работает по встроенной копии.

@@ -150,6 +150,14 @@ systemctl is-active garant-mvp garant-mvp-web
 - `SVG_LLM_ENABLED=0` по умолчанию: схема детерминированная; для LLM задать `OPENROUTER_API_KEY` и
   `SVG_LLM_MODEL` (бесплатная модель) и `SVG_LLM_ENABLED=1` — при ошибке/таймауте фолбэк детерминированный.
 - Логи только в journald (`journalctl -u garant-mvp`, `-u garant-mvp-web`); токены и тексты сообщений не пишутся.
+- **Модули и заявки (C4, `GARANT_MODULES`, `LEADS_CHANNEL`, `LEADS_CHAT_ID`):** `GARANT_MODULES=all`
+  или CSV (`map,laws,docs,reporting,kii,audit,methodist,manager,bots,ai,arm,profile`), пусто = все
+  включены, `none` = все выключены, можно `all,-docs`. Выключенный `docs` → 503
+  `{"ok":false,"reason":"module_disabled"}` на `/documents/*`, `profile` → на `/profile/*`.
+  `LEADS_CHANNEL=max|tg` + `LEADS_CHAT_ID=<chat_id менеджера>` включают отправку заявок `POST /leads`
+  в чат (пусто → клиент получает фолбэк-ссылки на ботов); ничего не хранится в БД и логах.
+  Публичные без Bearer: `GET /modules`, `/map`, `/laws`, `/calendar`, `POST /leads` — проверка после
+  деплоя: `curl -s http://127.0.0.1:8106/modules`, `curl -s http://127.0.0.1:8106/map | head -c 200`.
 - `enable --now` сам по себе не перезапускает активные юниты, поэтому деплой выполняет `restart` обоих
   сервисов. Если обновляли код вручную (без `deploy.py`) — `sudo systemctl restart garant-mvp garant-mvp-web`.
 - Прокси: `ALL_PROXY`/`NO_PROXY`/`MAX_CA_BUNDLE` заданы в `Environment=` юнитов; `NO_PROXY` включает MAX API и

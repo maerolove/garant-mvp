@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     docset_map_path: Path = PROJECT_ROOT / "app" / "scenarios" / "docset_map.json"
     tariffs_path: Path = PROJECT_ROOT / "legal" / "tariffs.yaml"  # единственный источник цен
     legal_dir: Path = PROJECT_ROOT / "legal"  # consent_v2.md, privacy_policy.md, notice.md (сервисные юртексты)
+    # --- включаемые модули и заявки менеджеру (C4: карта требований) ---
+    # CSV: пусто -> все включены; all / none / "all,-docs" / "+manager" (см. app/core/modules.py).
+    garant_modules: str = ""
+    leads_channel: str = ""  # max | tg | "" (не отправлять, отдавать фолбэк на ботов)
+    leads_chat_id: str = ""  # chat_id получателя заявок для выбранного канала
+    map_content_path: Path = Path(__file__).resolve().parent / "content" / "map_2027.json"
     # Каталог сборок (tmpfs). Пусто -> <каталог БД>/builds (тесты изолируются вместе с DB_PATH).
     builds_dir: Path | None = None
     build_ttl_s: int = 900  # TTL ссылки на ZIP: 15 минут
@@ -179,6 +185,7 @@ class Settings(BaseSettings):
         "tariffs_path",
         "legal_dir",
         "builds_dir",
+        "map_content_path",
         mode="after",
     )
     @classmethod

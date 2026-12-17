@@ -13,19 +13,24 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api import documents, legal, profile, system, webhooks
+from app.api import content, documents, legal, profile, system, webhooks
+from app.api.modules_gate import ModuleDisabled, module_disabled_response
 from app.channels.max_client import MaxClient
 from app.channels.max_router import MaxUpdateRouter
+from app.channels.tg_client import TgClient
 from app.channels.worker import DialogWorker
 from app.config import ensure_prod_ready, get_settings
 from app.core.ai.assistant import Assistant
+from app.core.content import load_map_content
 from app.core.dialog.engine import DialogEngine
 from app.core.docgen.zip_builder import DocGenService
 from app.core.enrich.service import EnrichService
 from app.core.log import block, configure_logging, get_logger
+from app.core.modules import enabled_ids
 from app.core.profile.service import ProfileService
 from app.db.repositories import Repository
 
@@ -88,18 +93,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     enricher = EnrichService(settings, repository)
     engine = DialogEngine.load(settings.scenario_path, enricher)
     client = MaxClient(settings)
+    tg_client = TgClient(settings)
     profiles = ProfileService(settings, repository)
     docgen = DocGenService(settings, repository)
     assistant = Assistant(settings)
+    map_content = load_map_content(settings.map_content_path)
+    if map_content is None:
+        _LOG.warning(block("main", "lifespan", "WARN", "map content unavailable (see core.content)"))
 
     app.state.settings = settings
     app.state.repo = repository
     app.state.engine = engine
     app.state.enricher = enricher
     app.state.max_client = client
+    app.state.tg_client = tg_client
     app.state.profiles = profiles
     app.state.docgen = docgen
     app.state.assistant = assistant
+    app.state.content = map_content
     router = MaxUpdateRouter(
         engine=engine,
         repository=repository,
@@ -134,7 +145,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 f"db={settings.db_path.name} scenario={engine.consent_version} "
                 f"questions={engine.question_count} workers={worker.workers} "
                 f"profile_master_key={bool(settings.profile_master_key.strip())} "
-                f"enrich={'api_fns' if settings.api_fns_enabled else 'manual'}"
+                f"enrich={'api_fns' if settings.api_fns_enabled else 'manual'} "
+                f"modules={len(enabled_ids(settings))}"
             ),
         )
     )
@@ -148,18 +160,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await worker.stop()
         await enricher.aclose()
         await client.aclose()
+        await tg_client.aclose()
         repository.close()
         _LOG.info(block("main", "lifespan", "END", "resources released"))
 
 
 def create_app() -> FastAPI:
     """
-    @contract Собирает приложение: lifespan + CORS + роутеры system/webhooks/profile/documents.
+    @contract Собирает приложение: lifespan + CORS + роутеры system/webhooks/legal/content/profile/documents.
     @pre нет
     @post Возвращает новый экземпляр FastAPI: GET /healthz, GET /readyz, POST /webhook/max[/{secret}],
-          /profile/*, /documents/* (включая /documents/build-direct), GET /d/{token}, CORS для WebView
-          (allow_origins=["*"], GET/POST/OPTIONS, Authorization/Content-Type, expose_headers для
-          Content-Disposition и X-Garant-*, без credentials).
+          /legal/*, /modules, /map, /laws, /calendar, POST /leads, /profile/*, /documents/* (включая
+          /documents/build-direct), GET /d/{token}, CORS для WebView (allow_origins=["*"],
+          GET/POST/OPTIONS, Authorization/Content-Type, expose_headers для Content-Disposition и
+          X-Garant-*, без credentials). Выключенный модуль (GARANT_MODULES) -> 503 module_disabled.
           В prod (APP_ENV=prod) /docs и /openapi.json отключены.
     @return FastAPI
     @throws ничего не поднимает (инициализация ресурсов — в lifespan).
@@ -197,9 +211,17 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         max_age=600,
     )
+
+    @app.exception_handler(ModuleDisabled)
+    async def _on_module_disabled(_request: Request, exc: ModuleDisabled) -> JSONResponse:
+        """@contract Выключенный модуль -> 503 {"ok":false,"reason":"module_disabled"} (без трейса)."""
+        _LOG.info(block("main", "module_gate", "SKIP", f"module={exc.module_id}"))
+        return module_disabled_response()
+
     app.include_router(system.router)
     app.include_router(webhooks.router)
     app.include_router(legal.router)
+    app.include_router(content.router)
     app.include_router(profile.router)
     app.include_router(profile.export_router)
     app.include_router(documents.router)

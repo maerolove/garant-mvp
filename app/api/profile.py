@@ -22,12 +22,16 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.api.auth import require_api_token
+from app.api.modules_gate import require_module
 from app.core.log import block, get_logger
 from app.core.profile.service import ProfileError, ProfileService
 from app.db.repositories import RepositoryBusy
 
 _LOG = get_logger("api.profile")
-router = APIRouter(tags=["profile"], dependencies=[Depends(require_api_token)])
+router = APIRouter(
+    tags=["profile"],
+    dependencies=[Depends(require_api_token), Depends(require_module("profile"))],
+)
 # Публичный роутер без Bearer: одноразовая ссылка экспорта /e/{token} (capability URL, как /d/{token}).
 export_router = APIRouter(tags=["profile"])
 

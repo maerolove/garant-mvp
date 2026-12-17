@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.api.auth import require_api_token
+from app.api.modules_gate import require_module
 from app.core.docgen.render import BuildFailed
 from app.core.docgen.zip_builder import DocGenService, DownloadUnavailable
 from app.core.log import block, get_logger
@@ -224,7 +225,10 @@ def _resolve_subject(
     return org_obj.to_dict(), repository.get_answers(session_id), "session", session_id
 
 
-@router.get("/documents/schema.svg", dependencies=[Depends(require_api_token)])
+@router.get(
+    "/documents/schema.svg",
+    dependencies=[Depends(require_api_token), Depends(require_module("docs"))],
+)
 async def documents_schema_svg(
     request: Request, session_id: str = "", client_id: str = ""
 ) -> Response:
@@ -264,7 +268,10 @@ async def documents_schema_svg(
     )
 
 
-@router.post("/documents/build", dependencies=[Depends(require_api_token)])
+@router.post(
+    "/documents/build",
+    dependencies=[Depends(require_api_token), Depends(require_module("docs"))],
+)
 async def build_documents(request: Request) -> JSONResponse:
     """
     @contract POST /documents/build — сборка комплекта для WebUI по client_id или session_id.
@@ -334,7 +341,10 @@ async def build_documents(request: Request) -> JSONResponse:
     )
 
 
-@router.post("/documents/build-direct", dependencies=[Depends(require_api_token)])
+@router.post(
+    "/documents/build-direct",
+    dependencies=[Depends(require_api_token), Depends(require_module("docs"))],
+)
 async def build_documents_direct(request: Request) -> Response:
     """
     @contract POST /documents/build-direct — чистая сборка ZIP по JSON из мобильного приложения.

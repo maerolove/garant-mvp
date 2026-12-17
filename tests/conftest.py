@@ -160,6 +160,11 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., An
         monkeypatch.setenv("PURGE_INTERVAL_S", "0")
         monkeypatch.setenv("SVG_LLM_ENABLED", "0")
         monkeypatch.setenv("OPENROUTER_API_KEY", "")
+        # C4: включаемые модули, заявки менеджеру и контент карты — детерминированно (без операторских ENV).
+        monkeypatch.setenv("GARANT_MODULES", "")
+        monkeypatch.setenv("LEADS_CHANNEL", "")
+        monkeypatch.setenv("LEADS_CHAT_ID", "")
+        monkeypatch.setenv("MAP_CONTENT_PATH", str(PROJECT_ROOT / "app" / "content" / "map_2027.json"))
         for key, value in (env or {}).items():
             monkeypatch.setenv(key, value)
         if token_present:
