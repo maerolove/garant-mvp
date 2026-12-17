@@ -2,7 +2,16 @@
 
 Прод-режим: **polling** (`app.run_bots`: MAX + Telegram) + локальный HTTP-API на `127.0.0.1:8106`
 (uvicorn: `/healthz`, `/readyz`, `/d/{token}`, `/documents/*`, `/profile/*`). Наружу порт не публикуется:
-`mvp.garant-plus.pro` указывает на чужой IP, ingress 194 закрыт; ссылки в чате строятся от `PUBLIC_BASE_URL`.
+`mvp.garant-plus.pro` указывает на чужой IP, ingress 194 закрыт. **Файлы доставляются прямо в чат**
+(MAX `POST /uploads?type=file` → `POST /messages` с `type=file`; Telegram `sendDocument`): ZIP комплекта и
+зашифрованный профиль приходят документом, поэтому ссылки `/d/{token}` и `/e/{token}` опциональны
+(ссылки в тексте строятся от `PUBLIC_BASE_URL` и работают только при публичном URL).
+
+**Сеть/прокси на сервере:** Telegram ходит через локальный SOCKS5 (`ALL_PROXY=socks5h://127.0.0.1:1080`,
+нужен `socksio==1.0.0` из `deploy/requirements.txt`, wheel лежит в `deploy/wheels/`);
+MAX и его загрузки (`platform-api2.max.ru`, `*.oneme.ru`, `*.okcdn.ru`) идут напрямую:
+`NO_PROXY=platform-api2.max.ru,.oneme.ru,.okcdn.ru,127.0.0.1,localhost`, `MAX_CA_BUNDLE=certs/russian_trusted_bundle.pem`.
+Обе переменные заданы в `Environment=` обоих systemd-юнитов.
 
 ## Состав `deploy/`
 
@@ -10,7 +19,7 @@
 |---|---|
 | `garant-mvp.service` | systemd-юнит ботов: `python -m app.run_bots` (`User=user`, `Restart=always`, `MemoryMax=600M`, `PrivateTmp`, `NoNewPrivileges`) |
 | `garant-mvp-web.service` | systemd-юнит API: `uvicorn app.main:app --host 127.0.0.1 --port 8106` (`MemoryMax=300M`) |
-| `requirements.txt` | прод-зависимости с зафиксированными версиями (cryptography, fastapi, httpx, pydantic, pydantic-settings, python-docx, python-multipart, PyYAML, uvicorn) |
+| `requirements.txt` | прод-зависимости с зафиксированными версиями (cryptography, fastapi, httpx, pydantic, pydantic-settings, python-docx, python-multipart, PyYAML, socksio, uvicorn); wheel `socksio-1.0.0` — в `deploy/wheels/` для офлайн-установки |
 | `requirements-dev.txt` | `-r requirements.txt` + pytest / flake8 / radon (на сервер не ставится) |
 | `deploy.py` | сборка `deploy/dist/garant-mvp-<ts>.tar.gz` + выкладка через paramiko (sftp + ssh + `sudo -n`) |
 | `ENV.prod.example` | шаблон `/opt/garant_mvp/.env` (только имена и пояснения, без значений секретов) |
@@ -84,14 +93,16 @@ python deploy\deploy.py --dry-run
 ### Шаг 3. Выкладка
 
 ```powershell
-python deploy\deploy.py              # загрузка, установка, enable --now, healthz
-python deploy\deploy.py --no-start   # только установка (юниты enable без запуска)
+python deploy\deploy.py              # загрузка, установка, enable --now + restart, healthz
+python deploy\deploy.py --no-start   # только установка (юниты enable без запуска/перезапуска)
 ```
 
 Что делает скрипт на сервере: sftp-загрузка tar в `/tmp` → бэкап `/opt/garant_mvp` в `/opt/garant_mvp.bak-<ts>`
 → распаковка (существующий `.env` не перезаписывается) → `python3 -m venv .venv` +
 `.venv/bin/python -m pip install -q -r deploy/requirements.txt` → `sudo -n cp deploy/*.service /etc/systemd/system/`
-→ `sudo -n systemctl daemon-reload` → `enable --now` (или `enable` при `--no-start`) →
+→ `sudo -n systemctl daemon-reload` → `sudo -n systemctl enable --now garant-mvp.service garant-mvp-web.service`
+→ `sudo -n systemctl restart garant-mvp.service garant-mvp-web.service` (уже запущенные сервисы
+перезапускаются и подхватывают новый код; `--no-start` делает только `enable` без запуска/перезапуска) →
 `curl 127.0.0.1:8106/healthz` (до 20 с) и `/readyz` → `systemctl is-active` → удаление tar из `/tmp`.
 
 Флаги: `--host`, `--user`, `--key`, `--port`, `--no-start`, `--dry-run`.
@@ -108,9 +119,12 @@ ss -ltn | grep 127.0.0.1:8106
 ```
 
 Смоук в чате: `/start` → «принимаю» → организация → ответы анкеты → «подтвердить» →
-в ответе «Готово: N документов, ссылка: … (действует 15 мин)». Ссылка ведёт на `PUBLIC_BASE_URL`
-(`http://127.0.0.1:8106/d/{token}`) — пока это loopback: извне недоступна, для клиента позже нужен
-nginx/домен или туннель; сам ZIP лежит в `/opt/garant_mvp/var/builds/<sha256(token)>.zip` и живёт 15 минут.
+в ответе «Готово: N документов, ссылка: … (действует 15 мин)», а следом бот присылает **ZIP-файл документом**
+(`garant-docs-<org>-<YYYYMMDD>.zip`); `/profile_export` присылает код, ссылку и **зашифрованный файл профиля**
+(`garant-profile-*.json`). Если отправка файла не удалась (ошибка upload/сети), остаётся прежний текст со ссылкой
+`PUBLIC_BASE_URL/d/{token}` — она ведёт на loopback `http://127.0.0.1:8106` и извне недоступна без nginx/домена/туннеля;
+сам ZIP лежит в `/opt/garant_mvp/var/builds/<sha256(token)>.zip` и живёт 15 минут. Для реальной доставки файлом
+внешний URL не нужен.
 
 ## Откат
 
@@ -136,3 +150,12 @@ systemctl is-active garant-mvp garant-mvp-web
 - `SVG_LLM_ENABLED=0` по умолчанию: схема детерминированная; для LLM задать `OPENROUTER_API_KEY` и
   `SVG_LLM_MODEL` (бесплатная модель) и `SVG_LLM_ENABLED=1` — при ошибке/таймауте фолбэк детерминированный.
 - Логи только в journald (`journalctl -u garant-mvp`, `-u garant-mvp-web`); токены и тексты сообщений не пишутся.
+- `enable --now` сам по себе не перезапускает активные юниты, поэтому деплой выполняет `restart` обоих
+  сервисов. Если обновляли код вручную (без `deploy.py`) — `sudo systemctl restart garant-mvp garant-mvp-web`.
+- Прокси: `ALL_PROXY`/`NO_PROXY`/`MAX_CA_BUNDLE` заданы в `Environment=` юнитов; `NO_PROXY` включает MAX API и
+  домены загрузок (`platform-api2.max.ru,.oneme.ru,.okcdn.ru,127.0.0.1,localhost`), иначе `httpx` погнал бы
+  upload MAX через SOCKS5. Для Telegram нужен установленный `socksio==1.0.0` (см. `deploy/requirements.txt`).
+- Доставка файлов: MAX — `POST /uploads?type=file` (multipart-поле `data`) → токен → `POST /messages`
+  с `attachments:[{"type":"file","payload":{"token":…}}]` (+ `inline_keyboard` при кнопках); при ошибке
+  upload/отправки — WARN и фолбэк на текст со ссылкой. Telegram — `sendDocument` (multipart `document`),
+  при ошибке — фолбэк на текст.

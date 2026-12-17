@@ -10,4 +10,5 @@ pydantic-settings==2.13.1
 python-docx==1.2.0
 python-multipart==0.0.22
 PyYAML==6.0.3
+socksio==1.0.0
 uvicorn==0.41.0

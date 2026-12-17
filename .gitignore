@@ -8,3 +8,9 @@ venv/
 deploy/dist/
 templates_docx/
 *.log
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/www/
+android/apk/

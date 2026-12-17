@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Foreground адаптивной иконки: белый лист документа с загнутым уголком, 3 строки текста и бирюзовая галочка.
+     Viewport 108x108, содержимое в безопасной зоне 66dp (центр 54,54). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Лист документа -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40,26 H62 L71,35 V79 Q71,82 68,82 H40 Q37,82 37,79 V29 Q37,26 40,26 Z" />
+
+    <!-- Загнутый уголок -->
+    <path
+        android:fillColor="#BFDBFE"
+        android:pathData="M62,26 L71,35 H65 Q62,35 62,32 Z" />
+
+    <!-- Строки текста -->
+    <path
+        android:fillColor="#1D4ED8"
+        android:pathData="M43,42 H64 Q65.5,42 65.5,43.5 Q65.5,45 64,45 H43 Q41.5,45 41.5,43.5 Q41.5,42 43,42 Z" />
+    <path
+        android:fillColor="#1D4ED8"
+        android:pathData="M43,49 H61 Q62.5,49 62.5,50.5 Q62.5,52 61,52 H43 Q41.5,52 41.5,50.5 Q41.5,49 43,49 Z" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M43,56 H57 Q58.5,56 58.5,57.5 Q58.5,59 57,59 H43 Q41.5,59 41.5,57.5 Q41.5,56 43,56 Z" />
+
+    <!-- Бирюзовая галочка в круге -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,61 A11,11 0 1,0 54,83 A11,11 0 1,0 54,61 Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M48.8,72.2 L52.8,76.2 L59.6,68.4" />
+</vector>

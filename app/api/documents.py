@@ -1,19 +1,23 @@
 # MODULE: api.documents
-# PURPOSE: HTTP-доступ к сборке документов (B6): выдача ZIP по одноразовой ссылке /d/{token}
-#          и запуск сборки из WebUI (POST /documents/build по client_id или session_id).
+# PURPOSE: HTTP-доступ к сборке документов (B6): выдача ZIP по одноразовой ссылке /d/{token},
+#          запуск сборки из WebUI (POST /documents/build по client_id или session_id) и прямая
+#          сборка из мобильного приложения по JSON (POST /documents/build-direct) без БД.
 # CONTRACT: GET /d/{token} отдаёт application/zip ровно один раз в пределах TTL (иначе 404);
 #           POST /documents/build -> 200 {ok,url,documents,warnings,codes,expires_at},
 #           422 {ok:false,reason:"build_failed",missing:[...]}, 404 при отсутствии субъекта.
+#           POST /documents/build-direct -> 200 application/zip + X-Garant-* заголовки,
+#           422 build_failed, 400 invalid_json/invalid_body, 413 too_big, 503 busy/docgen_unavailable;
+#           в БД ничего не пишется, реквизиты организации и ответы не логируются.
 #           Токен выдачи не логируется; в ответах нет ПДн.
 # DEPENDENCIES: fastapi, app.core.docgen.zip_builder, app.db.repositories
 # GRACE-MARKUP: v21.0
-"""Эндпоинты документов: одноразовая ссылка на ZIP и сборка по профилю/сессии."""
+"""Эндпоинты документов: одноразовая ссылка на ZIP, сборка по профилю/сессии и build-direct."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Final, Mapping
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
@@ -25,12 +29,96 @@ from app.core.log import block, get_logger
 
 _LOG = get_logger("api.documents")
 router = APIRouter(tags=["documents"])
-_BODY_LIMIT_BYTES = 16 * 1024  # служебное JSON-тело /documents/build (client_id/session_id)
+_BODY_LIMIT_BYTES = 16 * 1024  # JSON-тело /documents/build и /documents/build-direct
+
+# --- build-direct: allowlist полей, лимиты, семафор -------------------------------------
+_ORG_KEYS: Final[frozenset[str]] = frozenset(
+    {"name_full", "name_short", "inn", "ogrn", "kpp", "address", "city", "region"}
+)
+_ANSWER_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "org_type",
+        "arm_count",
+        "arm_purpose",
+        "os",
+        "szi",
+        "szi_replace",
+        "fstek_license",
+        "fstek_number",
+        "uz_level",
+        "frdo",
+        "email_kp",
+    }
+)
+_SKIP_VALUES: Final[frozenset[str]] = frozenset({"-", "__ephemeral__", "пропустить"})
+_VALUE_MAX_LEN: Final[int] = 200
+_DIRECT_CONCURRENCY: Final[int] = 3
+_DIRECT_WAIT_S: Final[float] = 15.0
+# Семафор на event loop: TestClient/uvicorn используют разные loop'ы, а Semaphore привязывается
+# к первому loop'у при ожидании; поэтому держим по экземпляру на loop (не более 16 записей).
+_DIRECT_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+
+
+def _direct_semaphore() -> asyncio.Semaphore:
+    """
+    @contract Семафор ограничения одновременных сборок build-direct (3 на процесс).
+    @pre вызывается из работающего event loop (async-эндпоинт).
+    @post Возвращает asyncio.Semaphore(_DIRECT_CONCURRENCY), привязанный к текущему loop.
+    @return asyncio.Semaphore
+    @belief [INVARIANT: bounded_direct_builds] одновременно собирается не более 3 комплектов.
+    """
+    loop_key = id(asyncio.get_running_loop())
+    semaphore = _DIRECT_SEMAPHORES.get(loop_key)
+    if semaphore is None:
+        if len(_DIRECT_SEMAPHORES) >= 16:
+            _DIRECT_SEMAPHORES.clear()
+        semaphore = asyncio.Semaphore(_DIRECT_CONCURRENCY)
+        _DIRECT_SEMAPHORES[loop_key] = semaphore
+    return semaphore
+
+
+def _clean_direct_value(value: Any) -> str:
+    """
+    @contract Нормализует значение поля build-direct: только строки/числа, ≤200 символов.
+    @pre value — элемент JSON-объекта (может быть любым типом).
+    @post Непустая строка без крайних пробелов и без маркеров пропуска («-», «__ephemeral__»,
+          «пропустить», регистр не важен); bool/None/объекты/массивы -> ''.
+    @param value Сырое значение из JSON.
+    @return str ('' = значение отсутствует, в словарь не включается)
+    @belief [INVARIANT] маркеры пропуска не попадают в документы как текст.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    text = str(value).strip()
+    if not text or text in _SKIP_VALUES or text.lower() == "пропустить":
+        return ""
+    return text[:_VALUE_MAX_LEN]
+
+
+def _sanitize_direct_map(raw: Mapping[str, Any], allowed: frozenset[str]) -> dict[str, str]:
+    """
+    @contract Allowlist-санитизация объекта org/answers для build-direct.
+    @pre raw — JSON-объект из тела запроса.
+    @post В результате только ключи из allowed с непустыми строками (≤200 символов);
+          неизвестные ключи и маркеры пропуска молча отбрасываются.
+    @param raw Исходный объект из тела.
+    @param allowed Allowlist допустимых ключей.
+    @return dict[str, str]
+    @belief [INVARIANT: direct_allowlist] произвольные поля JSON не доходят до шаблонов и логов.
+    """
+    cleaned: dict[str, str] = {}
+    for key in allowed:
+        if key not in raw:
+            continue
+        value = _clean_direct_value(raw.get(key))
+        if value:
+            cleaned[key] = value
+    return cleaned
 
 
 async def _read_build_body(request: Request) -> tuple[dict[str, Any] | None, int]:
     """
-    @contract Читает JSON-тело POST /documents/build потоком с лимитом 16 КБ.
+    @contract Читает JSON-тело POST /documents/build и /documents/build-direct потоком с лимитом 16 КБ.
     @pre Тело может отсутствовать/быть битым/превышать лимит.
     @post (dict, 200) при успехе; (None, 413) если тело больше лимита; (None, 400) если не JSON-объект.
     @param request Запрос FastAPI.
@@ -243,6 +331,88 @@ async def build_documents(request: Request) -> JSONResponse:
                 + subject_id
             ),
         }
+    )
+
+
+@router.post("/documents/build-direct", dependencies=[Depends(require_api_token)])
+async def build_documents_direct(request: Request) -> Response:
+    """
+    @contract POST /documents/build-direct — чистая сборка ZIP по JSON из мобильного приложения.
+    @pre Тело JSON (≤16 КБ): {"org": {...}, "answers": {...}} (оба — объекты); поля проходят
+         allowlist-санитизацию (≤200 символов, маркеры пропуска = отсутствие); Bearer проверен.
+    @post 200 application/zip + Content-Disposition (garant-docs-<slug>-<YYYYMMDD>.zip),
+          Cache-Control: no-store, X-Garant-Documents, X-Garant-Codes, X-Garant-Warnings,
+          X-Garant-Has-Schema; 400 invalid_json/invalid_body; 413 too_big;
+          422 {ok:false,reason:"build_failed",missing:[...]}; 503 busy/docgen_unavailable;
+          500 build_error при непредвиденном сбое рендера.
+    @param request Запрос FastAPI.
+    @return Response (ZIP либо JSON ошибки)
+    @belief [INVARIANT: no_db_side_effects] ни builds, ни audit, ни файлы на диске не создаются.
+    @belief [INVARIANT: no_pii_in_logs] org/answers/email не логируются; в логе только счётчики и коды.
+    @belief [INVARIANT: bounded_direct_builds] не более 3 одновременных сборок; ожидание ≤15 с -> 503 busy.
+    """
+    service = _docgen(request)
+    if service is None:
+        return JSONResponse({"ok": False, "reason": "docgen_unavailable"}, status_code=503)
+    body, status = await _read_build_body(request)
+    if body is None:
+        reason = "too_big" if status == 413 else "invalid_json"
+        return JSONResponse({"ok": False, "reason": reason}, status_code=status)
+    raw_org = body.get("org")
+    raw_answers = body.get("answers")
+    if not isinstance(raw_org, dict) or not isinstance(raw_answers, dict):
+        return JSONResponse({"ok": False, "reason": "invalid_body"}, status_code=400)
+    org = _sanitize_direct_map(raw_org, _ORG_KEYS)
+    answers = _sanitize_direct_map(raw_answers, _ANSWER_KEYS)
+    semaphore = _direct_semaphore()
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=_DIRECT_WAIT_S)
+    except TimeoutError:
+        _LOG.warning(block("api.documents", "build_documents_direct", "BUSY", 'subject="direct"'))
+        return JSONResponse(
+            {"ok": False, "reason": "busy"}, status_code=503, headers={"Retry-After": "1"}
+        )
+    try:
+        result = await asyncio.to_thread(service.render_zip_bytes, org, answers)
+    except BuildFailed as exc:
+        _LOG.warning(
+            block(
+                "api.documents",
+                "build_documents_direct",
+                "FAIL",
+                f'missing_items={len(exc.missing)} subject="direct"',
+            )
+        )
+        return JSONResponse(
+            {"ok": False, "reason": "build_failed", "missing": list(exc.missing)}, status_code=422
+        )
+    except Exception as exc:  # noqa: BLE001 — не отдаём 500-трейс наружу
+        _LOG.error(block("api.documents", "build_documents_direct", "ERROR", f"{type(exc).__name__}"))
+        return JSONResponse({"ok": False, "reason": "build_error"}, status_code=500)
+    finally:
+        semaphore.release()
+    _LOG.info(
+        block(
+            "api.documents",
+            "build_documents_direct",
+            "END",
+            (
+                f"docs={result.documents} warnings={len(result.warnings)} "
+                f"codes={','.join(result.codes)} size={len(result.zip_bytes)} subject=\"direct\""
+            ),
+        )
+    )
+    return Response(
+        content=result.zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{result.archive_filename}"',
+            "Cache-Control": "no-store",
+            "X-Garant-Documents": str(result.documents),
+            "X-Garant-Codes": ",".join(result.codes),
+            "X-Garant-Warnings": ",".join(result.warnings),
+            "X-Garant-Has-Schema": "1" if result.has_schema else "0",
+        },
     )
 
 

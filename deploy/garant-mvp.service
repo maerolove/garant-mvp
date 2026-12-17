@@ -16,6 +16,10 @@ Group=user
 WorkingDirectory=/opt/garant_mvp
 EnvironmentFile=/opt/garant_mvp/.env
 Environment=PYTHONUNBUFFERED=1
+# Telegram на сервере — через локальный SOCKS5-прокси; MAX и его загрузки идут напрямую с CA-бандлом.
+Environment=ALL_PROXY=socks5h://127.0.0.1:1080
+Environment=NO_PROXY=platform-api2.max.ru,.oneme.ru,.okcdn.ru,127.0.0.1,localhost
+Environment=MAX_CA_BUNDLE=certs/russian_trusted_bundle.pem
 ExecStart=/opt/garant_mvp/.venv/bin/python -m app.run_bots
 Restart=always
 RestartSec=5

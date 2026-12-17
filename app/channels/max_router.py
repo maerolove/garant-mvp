@@ -14,6 +14,7 @@ import hashlib
 import json
 from typing import Any
 
+from app.channels.build_flow import BuildOutcome, build_caption
 from app.channels.channel_flow import PROFILE_COMMANDS, ProfileFlow, profile_command
 from app.channels.max_client import MaxApiError, MaxClient
 from app.channels.ui import UiMessage, to_max_buttons
@@ -63,6 +64,7 @@ class MaxUpdateRouter:
             send_replies=self._send_replies,
             profiles=profiles,
             docgen=docgen,
+            send_file=self._send_file_attachment,
         )
         self._ui = UiFlow(
             engine=engine,
@@ -289,20 +291,30 @@ class MaxUpdateRouter:
         elif result.answers_set or result.answers_unset:
             self._repository.merge_answers(session.id, result.answers_set, result.answers_unset)
         replies = list(result.replies)
+        build_artifact: BuildOutcome | None = None
         if result.profile_save:
             self._flow.save_profile(session, chat_hash)
             state = "build"
             outcome = await self._flow.build_after_profile(session)
             if outcome:
                 if replies:
-                    replies[-1] = f"{replies[-1]}\n\n{outcome}"
+                    replies[-1] = f"{replies[-1]}\n\n{outcome.text}"
                 else:
-                    replies = [outcome]
+                    replies = [outcome.text]
+                if outcome.ok and outcome.content:
+                    build_artifact = outcome
         else:
             state = result.state
 
         messages = self._ui.decorate(session, state, replies, has_consent=has_consent)
         await self._send_ui(chat_ref, messages)
+        if build_artifact is not None:
+            await self._send_file_attachment(
+                chat_ref,
+                build_artifact.filename,
+                build_artifact.content,
+                build_caption(build_artifact),
+            )
         _LOG.info(
             block(
                 "max_router",
@@ -335,6 +347,49 @@ class MaxUpdateRouter:
         elif update.action == "clear":
             self._repository.clear_org_profile(session_id)
         _LOG.info(block("max_router", "_apply_org_update", "END", f"action={update.action}"))
+
+    async def _send_file_attachment(
+        self,
+        chat_ref: str | int,
+        filename: str,
+        content: bytes,
+        caption: str,
+    ) -> None:
+        """
+        @contract Отправляет файл в чат MAX (ZIP комплекта / зашифрованный профиль).
+        @pre chat_ref валиден; filename/content непустые; caption — подпись.
+        @post Файл отправлен; при ошибке API/сети или отсутствии метода — WARN без падения
+              (фолбэк: текст со ссылкой уже отправлен отдельным сообщением).
+        @param chat_ref Чат MAX.
+        @param filename Имя файла.
+        @param content Байты файла.
+        @param caption Подпись к файлу.
+        @return None
+        @belief [INVARIANT] ошибка отправки файла не роняет сборку/экспорт профиля.
+        """
+        send_file = getattr(self._client, "send_file", None)
+        if not callable(send_file):
+            return
+        try:
+            await send_file(chat_ref, filename, content, caption=caption)
+        except MaxApiError as exc:
+            _LOG.warning(
+                block(
+                    "max_router",
+                    "_send_file_attachment",
+                    "WARN",
+                    f"file send failed status={exc.status} bytes={len(content)}",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — фолбэк на текст со ссылкой
+            _LOG.warning(
+                block(
+                    "max_router",
+                    "_send_file_attachment",
+                    "WARN",
+                    f"{type(exc).__name__} bytes={len(content)}",
+                )
+            )
 
     async def _send_replies(self, chat_ref: str | int, replies: tuple[str, ...]) -> None:
         """

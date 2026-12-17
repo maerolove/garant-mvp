@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import time
 from typing import Any, Final
 
 import httpx
 
 from app.config import Settings
+from app.core.hashing import hash_ref, short
 from app.core.log import block, get_logger
 
 _LOG = get_logger("tg_client")
@@ -198,6 +200,83 @@ class TgClient:
         if reply_markup:
             body["reply_markup"] = reply_markup
         return await self._call("sendMessage", body)
+
+    async def send_document(
+        self,
+        chat_id: int | str,
+        filename: str,
+        content: bytes,
+        caption: str = "",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        @contract sendDocument — отправка файла multipart/form-data (chat_id, document, caption).
+        @pre chat_id валиден; filename/content непустые; caption ≤1024; при MAX_DRY_RUN=1 сеть не используется.
+        @post Документ отправлен в чат; reply_markup добавляется только если передан.
+        @param chat_id Идентификатор чата Telegram.
+        @param filename Имя файла (≤200 символов).
+        @param content Байты файла.
+        @param caption Подпись к документу (обрезается до 1024 символов).
+        @param reply_markup Inline-клавиатура Telegram (опционально).
+        @return dict[str, Any] результат API (Message) либо {"dry_run": True}.
+        @throws ValueError если имя файла или содержимое пустые.
+        @throws TgApiError при ошибке API/сети (вызывающий делает фолбэк на текст со ссылкой).
+        @belief [INVARIANT] токен бота (в URL) и chat_id не логируются — только хеш чата и размер.
+        @belief [INVARIANT] multipart-поле документа называется "document" (Telegram Bot API).
+        """
+        if not str(filename or "").strip():
+            raise ValueError("filename must be non-empty")
+        if not content:
+            raise ValueError("content must be non-empty")
+        chat_hash = short(hash_ref("tg", chat_id, self._settings.hash_key))
+        if self._settings.max_dry_run:
+            _LOG.info(
+                block(
+                    "tg_client",
+                    "send_document",
+                    "DRY_RUN",
+                    f"chat={chat_hash} bytes={len(content)} (сеть не используется)",
+                )
+            )
+            return {"dry_run": True}
+        token = self._settings.telegram_bot_token.strip()
+        if not token:
+            raise TgApiError("sendDocument", description="token_absent")
+        url = f"{self._settings.tg_api_base.rstrip('/')}/bot{token}/sendDocument"
+        data: dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = str(caption)[:1024]
+        if reply_markup:
+            data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        files = {"document": (str(filename)[:200], content, "application/octet-stream")}
+        started = time.perf_counter()
+        try:
+            response = await self._http().post(url, data=data, files=files)
+        except httpx.HTTPError as exc:
+            _LOG.warning(block("tg_client", "send_document", "ERROR", f"network={type(exc).__name__}"))
+            raise TgApiError("sendDocument", description=type(exc).__name__) from None
+        body = _json_or_empty(response)
+        if response.status_code >= 400 or not body.get("ok", False):
+            description = str(body.get("description", ""))
+            _LOG.error(
+                block(
+                    "tg_client",
+                    "send_document",
+                    "ERROR",
+                    f"status={response.status_code} bytes={len(content)}",
+                )
+            )
+            raise TgApiError("sendDocument", status=response.status_code, description=description)
+        _LOG.info(
+            block(
+                "tg_client",
+                "send_document",
+                "END",
+                f"chat={chat_hash} bytes={len(content)} elapsed_ms={int((time.perf_counter() - started) * 1000)}",
+            )
+        )
+        result = body.get("result", {})
+        return result if isinstance(result, dict) else {"value": result}
 
     async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> dict[str, Any]:
         """

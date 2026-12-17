@@ -300,11 +300,15 @@ def _replace_in_element(root: Any, collector: _Collector, values: Mapping[str, s
     @param values Карта значений.
     @return None
     @belief [INVARIANT] абзацы без '{{' не изменяются (быстрый путь, не трогаем форматирование).
+    @belief [INVARIANT: stable_group_keys] ключ группы — сам lxml-элемент абзаца (или w:t при
+            отсутствии w:p-владельца), а не id(): словарь держит сильную ссылку на прокси абзаца до
+            конца группировки, поэтому один абзац = одна группа и адрес прокси не переиспользуется
+            (иначе w:t разных абзацев склеивались бы в первом w:t и второй абзац терял текст).
     """
-    groups: dict[int, list[Any]] = {}
+    groups: dict[Any, list[Any]] = {}
     for node in root.iter(qn("w:t")):
         owner = _owning_paragraph(node)
-        key = id(owner) if owner is not None else id(node)
+        key = owner if owner is not None else node
         groups.setdefault(key, []).append(node)
     for key, nodes in groups.items():
         joined = "".join(node.text or "" for node in nodes)

@@ -4,7 +4,8 @@
 #           --dry-run только собирает архив в deploy/dist и печатает план (paramiko не импортируется).
 #           Реальная выкладка: sftp tar-файлом (не стрим), backup /opt/garant_mvp.bak-<ts>,
 #           venv + pip install -r deploy/requirements.txt, юниты в /etc/systemd/system через sudo -n,
-#           daemon-reload, enable --now (если не --no-start), healthz-проверка, статусы.
+#           daemon-reload, enable --now + restart обоих юнитов (если не --no-start; уже запущенные
+#           сервисы перезапускаются и подхватывают новый код), healthz-проверка, статусы.
 #           Секреты не печатаются; содержимое .env никогда не читается и не передаётся в логах.
 # DEPENDENCIES: stdlib (tarfile, argparse, pathlib), paramiko (только для реальной выкладки)
 # GRACE-MARKUP: v21.0
@@ -186,14 +187,19 @@ def describe_plan(archive_path: Path, host: str, user: str, no_start: bool) -> l
     @return list[str]
     @belief [AUDIT] план не содержит секретов и значений .env.
     """
-    start_tail = "enable (без --now)" if no_start else "enable --now"
+    units = " ".join(UNITS)
+    start_tail = (
+        f"enable {units} (без запуска/перезапуска)"
+        if no_start
+        else f"enable --now {units} && sudo -n systemctl restart {units}"
+    )
     return [
         f"1) sftp upload {archive_path.name} -> {host}:/tmp/",
         f"2) backup: cp -a {REMOTE_DIR} {REMOTE_DIR}.bak-<ts> (если каталог уже есть)",
         f"3) tar -xzf /tmp/{archive_path.name} -C {REMOTE_DIR} (существующий .env не перезаписывается)",
         f"4) cd {REMOTE_DIR} && python3 -m venv .venv && .venv/bin/python -m pip install -r deploy/requirements.txt",
         f"5) sudo -n cp deploy/{{{','.join(UNITS)}}} /etc/systemd/system/ && sudo -n systemctl daemon-reload",
-        f"6) sudo -n systemctl {start_tail} {' '.join(UNITS)}",
+        f"6) sudo -n systemctl {start_tail}",
         "7) проверка: curl -fsS http://127.0.0.1:8106/healthz; systemctl is-active garant-mvp garant-mvp-web",
         f"8) пользователь на сервере: {user}; .env должен лежать в {REMOTE_DIR}/.env (600) до запуска",
     ]
@@ -269,7 +275,8 @@ def deploy(archive_path: Path, *, host: str, user: str, key_path: str, port: int
     @pre Сервер доступен, ключ валиден; при запуске (не --no-start) на сервере существует
          {REMOTE_DIR}/.env (иначе fail-loud с инструкцией).
     @post Архив распакован, venv/зависимости установлены, юниты установлены и (если не --no-start)
-          запущены; выполнен healthz-чек; архив в /tmp удалён.
+          включены (enable --now) и перезапущены (restart — активные сервисы подхватывают новый код);
+          выполнен healthz-чек; архив в /tmp удалён.
     @param archive_path Путь к tar.gz.
     @param host Хост сервера.
     @param user SSH-пользователь.
@@ -322,6 +329,9 @@ def deploy(archive_path: Path, *, host: str, user: str, key_path: str, port: int
         else:
             print("[deploy] enable --now units")
             run_remote(client, f"sudo -n systemctl enable --now {' '.join(UNITS)}")
+            # enable --now не перезапускает уже активные юниты: без restart новый код не подхватится.
+            print("[deploy] restart units (pick up new code)")
+            run_remote(client, f"sudo -n systemctl restart {' '.join(UNITS)}")
             print("[deploy] health check")
             healthy = False
             health_cmd = "curl -fsS --max-time 3 http://127.0.0.1:8106/healthz"

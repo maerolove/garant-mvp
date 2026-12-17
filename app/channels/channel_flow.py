@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Final
 
-from app.channels.build_flow import build_outcome_text
+from app.channels.build_flow import BuildOutcome, build_outcome
 from app.config import Settings
 from app.core.log import block, get_logger
 from app.core.profile.service import ProfileError, ProfileService
@@ -26,6 +27,7 @@ PROFILE_COMMANDS: Final[tuple[str, ...]] = ("/profile", "/profile_export", "/pro
 SYSTEM_COMMANDS: Final[tuple[str, ...]] = ("/help", "/menu", "/cancel")
 
 Sender = Callable[[Any, tuple[str, ...]], Awaitable[None]]
+SenderFile = Callable[[Any, str, bytes, str], Awaitable[None]]
 
 
 class _SafeVars(dict):
@@ -90,6 +92,7 @@ class ProfileFlow:
         send_replies: Sender,
         profiles: ProfileService | None = None,
         docgen: Any | None = None,
+        send_file: SenderFile | None = None,
     ) -> None:
         self._engine = engine
         self._repository = repository
@@ -97,6 +100,7 @@ class ProfileFlow:
         self._send = send_replies
         self._profiles = profiles
         self._docgen = docgen
+        self._send_file = send_file
 
     # --- команды профиля --------------------------------------------------
     async def handle_profile_command(
@@ -133,7 +137,10 @@ class ProfileFlow:
             await self._send(chat_ref, (self._profile_card_text(card),))
             return session.state
         if command == "/profile_export":
-            await self._send(chat_ref, (self._export_text(card),))
+            text, filename, content = self._export_bundle(card)
+            await self._send(chat_ref, (text,))
+            if filename and content:
+                await self._send_profile_file(chat_ref, filename, content)
             return session.state
         if command == "/profile_import":
             self._repository.set_dialog(session.id, {"import": {"step": "await_file", "at": _now_ts()}})
@@ -170,32 +177,60 @@ class ProfileFlow:
             )
         )
 
-    def _export_text(self, card: Any) -> str:
+    def _export_bundle(self, card: Any) -> tuple[str, str, bytes]:
         """
-        @contract Готовит сообщение с одноразовым кодом и ссылкой на файл экспорта.
+        @contract Готовит текст экспорта (код + ссылка) и зашифрованный файл профиля для вложения.
         @pre card — ProfileCard | None; профиль существует.
-        @post Возвращает текст с кодом (показывается один раз) и ссылкой; код не логируется.
+        @post Возвращает (текст, имя файла, байты JSON); при отсутствии профиля/ошибке — (текст, '', b'').
         @param card Карточка профиля.
-        @return str
-        @belief [INVARIANT] код не сохраняется ни в БД, ни в логах — только в этом сообщении.
+        @return tuple[str, str, bytes]
+        @belief [INVARIANT] код не сохраняется ни в БД, ни в логах — только в тексте сообщения.
+        @belief [INVARIANT] файл содержит только зашифрованный payload (schema/kdf/nonce/ciphertext/tag).
         """
         if card is None or self._profiles is None:
-            return self._engine.text("profile_absent")
+            return self._engine.text("profile_absent"), "", b""
         try:
             exported = self._profiles.export(card.client_id)
         except ProfileError as exc:
-            _LOG.warning(block("channel_flow", "_export_text", "ERROR", f"export failed: {exc.code}"))
-            return self._engine.text("export_failed").format_map(_SafeVars(reason=exc.code))
+            _LOG.warning(block("channel_flow", "_export_bundle", "ERROR", f"export failed: {exc.code}"))
+            return self._engine.text("export_failed").format_map(_SafeVars(reason=exc.code)), "", b""
         base = (self._settings.public_base_url or "").strip().rstrip("/")
         if exported.token:
             # Одноразовая ссылка /e/{token} без Bearer (B9): в чате не нужен API_TOKEN.
             url = f"{base}/e/{exported.token}" if base else f"/e/{exported.token}"
         else:
             url = f"{base}/profile/{card.client_id}/export" if base else f"/profile/{card.client_id}/export"
-        _LOG.info(block("channel_flow", "_export_text", "END", f"client={card.client_id[:12]}"))
-        return self._engine.text("export_ready").format_map(
+        text = self._engine.text("export_ready").format_map(
             _SafeVars(url=url, code=exported.code, filename=exported.filename)
         )
+        content = json.dumps(dict(exported.payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _LOG.info(
+            block("channel_flow", "_export_bundle", "END", f"client={card.client_id[:12]} bytes={len(content)}")
+        )
+        return text, exported.filename, content
+
+    def _export_text(self, card: Any) -> str:
+        """@contract Совместимая обёртка: только текст экспорта (код + ссылка)."""
+        return self._export_bundle(card)[0]
+
+    async def _send_profile_file(self, chat_ref: str | int, filename: str, content: bytes) -> None:
+        """
+        @contract Отправляет зашифрованный файл профиля документом в чат (если канал это умеет).
+        @pre filename/content непустые; self._send_file может быть None (тогда пропуск).
+        @post Файл отправлен; ошибка канала не роняет команду — остаётся текст со ссылкой.
+        @param chat_ref Чат для отправки.
+        @param filename Имя файла garant-profile-*.json.
+        @param content Зашифрованный JSON-файл профиля.
+        @return None
+        @belief [INVARIANT] код импорта в файл и подпись не попадают (он только в тексте сообщения).
+        """
+        if self._send_file is None:
+            return
+        caption = "Зашифрованный профиль ГАРАНТ. Код для импорта — в предыдущем сообщении."
+        try:
+            await self._send_file(chat_ref, filename, content, caption)
+        except Exception as exc:  # noqa: BLE001 — фолбэк на ссылку: ошибка файла не ломает экспорт
+            _LOG.warning(block("channel_flow", "_send_profile_file", "WARN", f"{type(exc).__name__}"))
 
     async def _handle_delete_command(self, session: Any, card: Any, chat_ref: str | int) -> None:
         """
@@ -517,17 +552,18 @@ class ProfileFlow:
             return
         _LOG.info(block("channel_flow", "save_profile", "END", f"client={card.client_id[:12]} v={card.version}"))
 
-    async def build_after_profile(self, session: Any) -> str | None:
+    async def build_after_profile(self, session: Any) -> BuildOutcome | None:
         """
-        @contract Собирает комплект документов после подтверждения анкеты (B6) и возвращает текст-итог.
+        @contract Собирает комплект документов после подтверждения анкеты (B6) и возвращает BuildOutcome.
         @pre Профиль сохранён; сессия только что перешла в состояние build.
         @post При наличии docgen запускается ровно одна сборка (в threadpool, не блокируя loop);
               в dialog_json пишется метка {"build": {"at": ..., "ok": bool}}; повторный вызов с меткой
-              сборку не запускает.
+              сборку не запускает. BuildOutcome несёт текст, ZIP-байты и имя файла для вложения.
         @param session Снимок сессии.
-        @return str | None — текст «Готово: …» / «Не могу собрать: …» либо None (docgen не настроен/уже собирали).
-        @throws ничего: ошибки сборки превращаются в текст (build_outcome_text), сбой записи метки — в лог.
+        @return BuildOutcome | None (None — docgen не настроен/уже собирали).
+        @throws ничего: ошибки сборки превращаются в BuildOutcome(ok=False), сбой метки — в лог.
         @belief [INVARIANT: build_idempotent] повторное «подтвердить» не создаёт второй ZIP.
+        @belief [INVARIANT: link_not_consumed] ZIP-байты берутся из BuildResult, одноразовая ссылка жива.
         """
         if self._docgen is None:
             return None
@@ -537,7 +573,7 @@ class ProfileFlow:
         org = self._repository.get_org_profile(session.id)
         answers = self._repository.get_answers(session.id)
         outcome = await asyncio.to_thread(
-            build_outcome_text,
+            build_outcome,
             self._docgen,
             self._engine,
             org.to_dict() if org is not None else {},
@@ -547,10 +583,9 @@ class ProfileFlow:
         )
         if outcome is None:
             return None
-        text, ok = outcome
-        dialog["build"] = {"at": _now_ts(), "ok": ok}
+        dialog["build"] = {"at": _now_ts(), "ok": outcome.ok}
         try:
             self._repository.set_dialog(session.id, dialog)
         except Exception as exc:  # noqa: BLE001 — метка не должна ломать выдачу ссылки
             _LOG.error(block("channel_flow", "build_after_profile", "ERROR", f"{type(exc).__name__}"))
-        return text
+        return outcome

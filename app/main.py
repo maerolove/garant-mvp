@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import documents, legal, profile, system, webhooks
 from app.channels.max_client import MaxClient
@@ -153,10 +154,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     """
-    @contract Собирает приложение: lifespan + роутеры system/webhooks/profile/documents.
+    @contract Собирает приложение: lifespan + CORS + роутеры system/webhooks/profile/documents.
     @pre нет
     @post Возвращает новый экземпляр FastAPI: GET /healthz, GET /readyz, POST /webhook/max[/{secret}],
-          /profile/*, /documents/*, GET /d/{token}. В prod (APP_ENV=prod) /docs и /openapi.json отключены.
+          /profile/*, /documents/* (включая /documents/build-direct), GET /d/{token}, CORS для WebView
+          (allow_origins=["*"], GET/POST/OPTIONS, Authorization/Content-Type, expose_headers для
+          Content-Disposition и X-Garant-*, без credentials).
+          В prod (APP_ENV=prod) /docs и /openapi.json отключены.
     @return FastAPI
     @throws ничего не поднимает (инициализация ресурсов — в lifespan).
     @belief [INVARIANT] фабрика не логирует секреты и не ходит в сеть на этапе импорта.
@@ -173,6 +177,25 @@ def create_app() -> FastAPI:
         docs_url=None if is_prod else "/docs",
         redoc_url=None,
         openapi_url=None if is_prod else "/openapi.json",
+    )
+    # CORS для Android WebView (origin https://appassets.androidplatform.net) и локальной отладки:
+    # без credentials (Bearer передаётся заголовком Authorization), preflight-кэш 10 мин.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+        # WebView (origin https://appassets.androidplatform.net) кросс-доменный: без expose_headers
+        # JS не прочитает имя файла и X-Garant-* (они не CORS-safelisted) — только их имена.
+        expose_headers=[
+            "Content-Disposition",
+            "X-Garant-Documents",
+            "X-Garant-Codes",
+            "X-Garant-Warnings",
+            "X-Garant-Has-Schema",
+        ],
+        allow_credentials=False,
+        max_age=600,
     )
     app.include_router(system.router)
     app.include_router(webhooks.router)

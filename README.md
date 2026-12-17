@@ -41,12 +41,54 @@ curl.exe -s http://127.0.0.1:8106/readyz
 | POST | `/profile/{client_id}/apply-import` | проверка кода и применение (chat_ref только серверный) | Bearer `API_TOKEN` |
 | POST | `/profile/{client_id}/delete` | удаление профиля (`confirm: true`) | Bearer `API_TOKEN` |
 | POST | `/documents/build` | сборка комплекта по `client_id`/`session_id` | Bearer `API_TOKEN` |
+| POST | `/documents/build-direct` | сборка ZIP по произвольным JSON `org`/`answers` (для APK), без записи в БД | Bearer `API_TOKEN` |
 | GET | `/documents/schema.svg` | SVG-схема инфраструктуры (`session_id`/`client_id`) | Bearer `API_TOKEN` |
 
 `API_TOKEN` (ENV): если задан — все `/profile/*` и `/documents/*` требуют `Authorization: Bearer <token>`
 (`hmac.compare_digest`), иначе 401. Пусто в dev — эндпоинты открыты (WARNING в лог). В prod `API_TOKEN`
 обязателен (≥16 символов), `/docs` и `/openapi.json` отключены. Ссылки `/d/{token}` и `/e/{token}` —
 capability URL без Bearer (одноразовые, с TTL), поэтому их можно открывать в браузере из чата.
+
+## Сборка комплекта из приложения (build-direct)
+
+Android-приложение (WebView, `https://appassets.androidplatform.net`) вызывает API через nginx
+(`/garant-api/` → `127.0.0.1:8106/`). Эндпоинт `POST /documents/build-direct` собирает комплект
+**по переданным JSON-данным**, без профиля/сессии в БД: `docset.codes_for(org_type, os)` → рендер
+DOCX → детерминированная `schema.svg` → ZIP (DOCX + `README.txt` + `schema.svg`) в памяти.
+**В БД ничего не пишется** (ни `builds`, ни `audit`), файлы на диск не кладутся, одноразовая
+ссылка `/d/{token}` не создаётся — ZIP отдаётся телом ответа. В логи попадают только счётчики,
+коды документов и `subject="direct"` (без реквизитов, названия организации и e-mail).
+
+Тело запроса (≤16 КБ, JSON): `{"org": {...}, "answers": {...}}`. Поля проходят allowlist:
+
+- `org`: `name_full`, `name_short`, `inn`, `ogrn`, `kpp`, `address`, `city`, `region`;
+- `answers`: `org_type`, `arm_count`, `arm_purpose`, `os`, `szi`, `szi_replace`,
+  `fstek_license`, `fstek_number`, `uz_level`, `frdo`, `email_kp`.
+
+Значения — только строки/числа (≤200 символов); пустые строки и маркеры `-`, `__ephemeral__`,
+`пропустить` считаются отсутствием; неизвестные ключи молча отбрасываются.
+
+```bash
+curl -sS -X POST "https://gas.45.39.60.127.sslip.io/garant-api/documents/build-direct" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"org":{"name_full":"ООО Ромашка","name_short":"ООО Ромашка","inn":"7700000000"},
+       "answers":{"org_type":"school","arm_count":"6_20","arm_purpose":"education","os":"win10"}}' \
+  -D headers.txt -o garant-docs.zip
+```
+
+Успех (200): `Content-Type: application/zip`, `Content-Disposition: attachment; filename="garant-docs-<slug>-<YYYYMMDD>.zip"`,
+`Cache-Control: no-store` и заголовки `X-Garant-Documents: <n>`, `X-Garant-Codes: D01,D02,...`,
+`X-Garant-Warnings: <коды через запятую; может быть пустым>`, `X-Garant-Has-Schema: 1|0`
+(только ASCII). Ошибки: 400 `{"ok":false,"reason":"invalid_json"|"invalid_body"}`,
+413 `{"ok":false,"reason":"too_big"}`, 422 `{"ok":false,"reason":"build_failed","missing":[...]}`
+(как `/documents/build`), 401 без/неверный Bearer, 503 `{"ok":false,"reason":"busy"|"docgen_unavailable"}`.
+Одновременно выполняются не более 3 сборок (семафор), ожидание до 15 с → при перегрузке 503 `busy`.
+
+CORS (`app/main.py`, `CORSMiddleware`): `allow_origins=["*"]`, `allow_methods=["GET","POST","OPTIONS"]`,
+`allow_headers=["Authorization","Content-Type"]`, `allow_credentials=False`, `max_age=600` — нужен для
+запросов из WebView (`Origin: https://appassets.androidplatform.net`) и локальной отладки в браузере.
+Bearer-токен — `API_TOKEN` из `.env`/`ENV`, в APK вшивается в `js/config.js` при сборке (`tools/build_web.py`).
 
 ## Команды в чате (MAX и Telegram — один код `channels/channel_flow.py`)
 
@@ -74,6 +116,25 @@ capability URL без Bearer (одноразовые, с TTL), поэтому и
   `nvidia/nemotron-3.5-lightning:free`, таймаут 15 с, 1 ретрай), лимит `AI_DAILY_LIMIT=20` на чат в сутки;
   при отсутствии ключа/ошибке — фолбэк с меню; ответ с дисклеймером «Не юридическая консультация.»
   и кнопками «Подготовить комплект» / «В меню».
+
+## Доставка файлов в чат (без публичного домена)
+
+Основной способ получить результат — **файл приходит документом прямо в чат**, ссылки `/d/{token}` и `/e/{token}`
+опциональны (нужен публичный `PUBLIC_BASE_URL`; при loopback `http://127.0.0.1:8106` они извне недоступны).
+
+- **ZIP комплекта после подтверждения анкеты:** бот присылает текст «Готово: N документов…» и следом файл
+  `garant-docs-<org-short>-<YYYYMMDD>.zip` с подписью (число документов, состав кодов, ОС, ссылка при наличии).
+  ZIP-байты берутся из результата сборки — одноразовая ссылка `/d/{token}` не гасится.
+- **MAX:** `POST /uploads?type=file` → `{"url": …}` → multipart `POST <upload_url>` (поле `data`, файл; ответ
+  JSON `{"fileId", "token"}` или XML/текст — поддерживаются оба варианта, токен берётся также из `/uploads`) →
+  `POST /messages` с `attachments: [{"type":"file","payload":{"token": …}}]` (+ `inline_keyboard` при кнопках).
+  Лимит файла до 4 ГБ, имя ≤200 символов.
+- **Telegram:** `sendDocument` multipart (`chat_id`, `document`, `caption`, опционально `reply_markup`).
+- **Профиль:** `/profile_export` присылает одноразовый код, ссылку `/e/{token}` и **зашифрованный файл**
+  `garant-profile-<ИНН|org>-<YYYYMMDD>.json` (~2 КБ, scrypt+AES-GCM) — его можно сохранить без ссылки.
+- **Фолбэк:** если upload/отправка файла не удалась (ошибка API/сети/таймаут), сборка/экспорт не падают —
+  остаётся прежний текст со ссылкой. В логах только хеш чата, размер и число кнопок (без имён/текстов/токенов).
+- `MAX_DRY_RUN=1` — отправка файлов только логируется (`send_file ... bytes=…`, без сети).
 
 ## Прод-гейты (`APP_ENV=prod`, `ensure_prod_ready`)
 
@@ -154,3 +215,33 @@ tests/                      pytest (B1–B9)
 | Computer-use на сервере | не реализовано; в коде только `tools/omni`-подобных агентов нет | отдельный трек: headless-браузер + агент действий, ресурсные лимиты для малых серверов (1 vCPU/1 ГБ) |
 | Все устройства | MAX/TG работают на любом устройстве; API/веб — по HTTP | публичный домен + TLS; при желании PWA-кабинет |
 | Обучение ИИ | inference готов | сбор обезличенных логов Q&A, дообучение FAQ-модели |
+
+## Android-приложение (APK)
+
+Исходники: папка `android/` (pure-Java WebView, `ru.garantplus.mvp`, minSdk 24 / targetSdk 34).
+Скачать готовую сборку: <https://gas.45.39.60.127.sslip.io/garant-app/GarantMVP.apk>
+
+Что умеет приложение (интерфейс полностью локальный, сборка комплекта — на сервере):
+- **Обучение** — 9 коротких уроков о продукте (ЕТК, ОРД, ФРДО, 152-ФЗ, приватность, B2B·A2A·C2C) + мини-квиз 5 вопросов;
+- **Конструктор** — согласие `consent_v2` → реквизиты организации (проверка контрольных чисел ИНН/ОГРН/КПП) →
+  11 вопросов с пояснением «Зачем это?» → сводка с ожидаемым составом комплекта;
+- **Результат** — `POST {API_BASE}/documents/build-direct` (Bearer) → ZIP сохраняется в `Download/GARANT/<имя>.zip`;
+- **Каталог** документов D01–D11 с описаниями, **Помощник** (поиск по FAQ), кнопки ботов MAX/Telegram
+  (фолбэк, если сервер недоступен).
+
+Сборка (Windows, JDK17 + Gradle 8.7 + Android SDK):
+```powershell
+$env:JAVA_HOME='C:\Tools\jdk17\jdk-17.0.21.1+2'
+python android\tools\build_web.py       # web/ -> assets/www + js/config.js (API_BASE + API_TOKEN)
+cd android; gradle assembleDebug --no-daemon
+# APK: android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Структура `android/`: `web/` — UI (HTML/CSS/JS без сборщика и CDN), `app/` — оболочка WebView и JS-мост
+`AndroidApp.saveZip/openExternal/toast/info`, `tools/` — `build_web.py` (копирование UI + генерация `config.js`)
+и `make_icons.py` (иконки). В репозитории нет токена: `web/js/config.js` содержит пустой `API_TOKEN`,
+рабочий токен подставляет `build_web.py` из ENV `GARANT_API_TOKEN` или `var/server_api_token.txt`;
+сгенерированный `assets/www/` в git не попадает.
+
+Точка входа API для приложения за nginx: `/garant-api/` → `http://127.0.0.1:8106/`, статика APK:
+`/garant-app/` → `/var/www/html/garant-app/`.

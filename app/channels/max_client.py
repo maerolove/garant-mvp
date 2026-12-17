@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
+import secrets
 import time
 from typing import Any, Final
 
@@ -49,6 +51,52 @@ class MaxApiError(RuntimeError):
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _multipart_file_body(field: str, filename: str, content: bytes) -> tuple[bytes, str]:
+    """
+    @contract Собирает тело multipart/form-data с одним файлом (поле data по докам MAX /uploads).
+    @pre filename непустой; content — байты файла.
+    @post Возвращает (тело, boundary); имя файла очищено от кавычек/переводов строк и обрезано до 200.
+    @param field Имя поля формы (MAX /uploads: "data").
+    @param filename Имя файла.
+    @param content Содержимое файла.
+    @return tuple[bytes, str]
+    """
+    boundary = "----garant" + secrets.token_hex(12)
+    safe_name = str(filename or "file").replace('"', "_").replace("\r", "").replace("\n", "")[:200]
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return head + content + tail, boundary
+
+
+def _extract_upload_token(payload: dict[str, Any], text_body: str) -> tuple[str, str]:
+    """
+    @contract Извлекает токен и file_id из ответа загрузки MAX (JSON/XML/текст).
+    @pre payload — разобранный JSON (может быть пустым); text_body — сырой текст ответа.
+    @post Возвращает (token, file_id); пустая строка, если поле отсутствовало.
+    @param payload JSON-ответ загрузки.
+    @param text_body Сырой текст ответа загрузки.
+    @return tuple[str, str]
+    @belief [INVARIANT] поддерживаются оба варианта: токен из POST /uploads и токен из ответа загрузки.
+    """
+    token = str(payload.get("token") or (payload.get("result") or {}).get("token") or "")
+    file_id = str(payload.get("fileId") or payload.get("file_id") or "")
+    if not token:
+        match = re.search(r'"token"\s*:\s*"([^"]+)"', text_body)
+        if match is None:
+            match = re.search(r"<token>\s*([^<\s]+)\s*</token>", text_body)
+        if match is not None:
+            token = match.group(1)
+    if not file_id:
+        match = re.search(r'"fileId"\s*:\s*"?(\d+)"?', text_body)
+        if match is not None:
+            file_id = match.group(1)
+    return token, file_id
 
 
 class MaxClient:
@@ -382,6 +430,135 @@ class MaxClient:
             return {"dry_run": True}
         result = await self._request("PATCH", "/me/commands", json_body={"commands": normalized})
         _LOG.info(block("max_client", "set_commands", "END", f"commands={len(normalized)}"))
+        return result
+
+    async def upload_file(self, filename: str, content: bytes) -> dict[str, Any]:
+        """
+        @contract Загружает файл в MAX: POST /uploads?type=file → multipart POST на upload_url → токен.
+        @pre filename непустой; content — байты; при MAX_DRY_RUN=1 сеть не используется.
+        @post Файл загружен; возвращает {"token": str, "file_id": str, "uploads_token": str}.
+              Токен берётся из ответа /uploads ИЛИ из ответа загрузки (JSON/XML/текст).
+        @param filename Имя файла (≤200 символов, как требует MAX).
+        @param content Содержимое файла.
+        @return dict[str, Any] (при dry-run — {"dry_run": True, "token": ""})
+        @throws ValueError если имя пустое или содержимое пустое.
+        @throws MaxApiError при ошибке API/сети или отсутствии токена/URL загрузки.
+        @belief [INVARIANT] тело файла и upload_url (содержит подпись) не логируются.
+        @belief [INVARIANT: max_upload_format] multipart-поле называется "data" (подтверждено dev.max.ru).
+        """
+        if not str(filename or "").strip():
+            raise ValueError("filename must be non-empty")
+        if not content:
+            raise ValueError("content must be non-empty")
+        if self._settings.max_dry_run:
+            _LOG.info(
+                block(
+                    "max_client",
+                    "upload_file",
+                    "DRY_RUN",
+                    f"filename_len={len(filename)} bytes={len(content)} (сеть не используется)",
+                )
+            )
+            return {"dry_run": True, "token": "", "file_id": "", "uploads_token": ""}
+        info = await self._request("POST", "/uploads", params={"type": "file"})
+        upload_url = str(info.get("url") or "")
+        if not upload_url:
+            raise MaxApiError("MAX uploads: url missing")
+        uploads_token = str(info.get("token") or "")
+        body, boundary = _multipart_file_body("data", filename, content)
+        client = self._http()
+        try:
+            response = await client.post(
+                upload_url,
+                content=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                timeout=max(30.0, float(self._settings.max_timeout_s) * 6),
+            )
+        except httpx.HTTPError as exc:
+            raise MaxApiError(f"MAX upload network error: {type(exc).__name__}") from None
+        if response.status_code >= 400:
+            _LOG.error(
+                block(
+                    "max_client",
+                    "upload_file",
+                    "ERROR",
+                    f"upload_status={response.status_code} bytes={len(content)}",
+                )
+            )
+            raise MaxApiError(f"MAX upload -> HTTP {response.status_code}", status=response.status_code)
+        payload: dict[str, Any] = {}
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            payload = {}
+        upload_token, file_id = _extract_upload_token(payload, response.text or "")
+        token = upload_token or uploads_token
+        if not token:
+            raise MaxApiError("MAX upload: token missing in response")
+        _LOG.info(
+            block("max_client", "upload_file", "END", f"bytes={len(content)} token={'yes' if token else 'no'}")
+        )
+        return {"token": token, "file_id": file_id, "uploads_token": uploads_token}
+
+    async def send_file(
+        self,
+        chat_id: str | int,
+        filename: str,
+        content: bytes,
+        caption: str = "",
+        buttons: list[list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        @contract Отправляет файл в чат MAX: upload_file → POST /messages с вложением type=file.
+        @pre chat_id валиден; filename/content непустые; caption ≤4000; buttons — inline-кнопки MAX.
+        @post Файл отправлен отдельным сообщением (caption — текст сообщения); при dry-run только лог.
+        @param chat_id Идентификатор чата MAX.
+        @param filename Имя файла (видно получателю).
+        @param content Байты файла.
+        @param caption Текст сообщения рядом с файлом.
+        @param buttons Ряды кнопок MAX (inline_keyboard) — добавляются вторым вложением.
+        @return dict[str, Any] ответ API либо {"dry_run": True}.
+        @throws MaxApiError при ошибке API/загрузки (вызывающий делает фолбэк на текст со ссылкой).
+        @belief [INVARIANT] в логах только хеш чата, размер и число кнопок — без имени/текста.
+        @belief [INVARIANT: file_with_buttons] файл + inline_keyboard — допустимая комбинация MAX.
+        """
+        if not str(filename or "").strip():
+            raise ValueError("filename must be non-empty")
+        if not content:
+            raise ValueError("content must be non-empty")
+        chat_hash = short(hash_ref("max", chat_id, self._settings.hash_key))
+        button_count = sum(len(row) for row in (buttons or []))
+        if self._settings.max_dry_run:
+            _LOG.info(
+                block(
+                    "max_client",
+                    "send_file",
+                    "DRY_RUN",
+                    f"chat={chat_hash} bytes={len(content)} buttons={button_count} (сеть не используется)",
+                )
+            )
+            return {"dry_run": True}
+        uploaded = await self.upload_file(filename, content)
+        token = str(uploaded.get("token") or "")
+        body: dict[str, Any] = {}
+        text = str(caption or "")[:4000]
+        if text:
+            body["text"] = text
+        attachments: list[dict[str, Any]] = [{"type": "file", "payload": {"token": token}}]
+        if buttons:
+            attachments.append({"type": "inline_keyboard", "payload": {"buttons": buttons}})
+        body["attachments"] = attachments
+        result = await self._request("POST", "/messages", params={"chat_id": chat_id}, json_body=body)
+        _LOG.info(
+            block(
+                "max_client",
+                "send_file",
+                "END",
+                f"chat={chat_hash} bytes={len(content)} buttons={button_count}",
+            )
+        )
         return result
 
     async def get_subscriptions(self) -> dict[str, Any]:

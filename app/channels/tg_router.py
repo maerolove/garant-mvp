@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.channels.build_flow import BuildOutcome, build_caption
 from app.channels.channel_flow import PROFILE_COMMANDS, ProfileFlow, profile_command
 from app.channels.tg_client import TgApiError, TgClient
 from app.channels.ui import UiMessage, to_tg_markup
@@ -57,6 +58,7 @@ class TgUpdateRouter:
             send_replies=self._send,
             profiles=profiles,
             docgen=docgen,
+            send_file=self._send_file_attachment,
         )
         self._ui = UiFlow(
             engine=engine,
@@ -160,13 +162,23 @@ class TgUpdateRouter:
         )
         state, outcome = await self._apply(session, result, chat_hash)
         replies = list(result.replies)
+        build_artifact: BuildOutcome | None = None
         if outcome:
             if replies:
-                replies[-1] = f"{replies[-1]}\n\n{outcome}"
+                replies[-1] = f"{replies[-1]}\n\n{outcome.text}"
             else:
-                replies.append(outcome)
+                replies.append(outcome.text)
+            if outcome.ok and outcome.content:
+                build_artifact = outcome
         messages = self._ui.decorate(session, state, replies, has_consent=has_consent)
         await self._send_messages(chat_id, messages)
+        if build_artifact is not None:
+            await self._send_file_attachment(
+                chat_id,
+                build_artifact.filename,
+                build_artifact.content,
+                build_caption(build_artifact),
+            )
         _LOG.info(
             block("tg_router", "_dispatch", "END", f"session={session.id[:12]} state={session.state}->{state}")
         )
@@ -215,6 +227,49 @@ class TgUpdateRouter:
             await answer(callback_id, notification)
         except Exception as exc:  # noqa: BLE001 — ошибка ответа на callback не роняет диалог
             _LOG.warning(block("tg_router", "_answer_callback", "WARN", f"{type(exc).__name__}"))
+
+    async def _send_file_attachment(
+        self,
+        chat_id: int,
+        filename: str,
+        content: bytes,
+        caption: str,
+    ) -> None:
+        """
+        @contract Отправляет документ в чат Telegram (ZIP комплекта / зашифрованный профиль).
+        @pre chat_id валиден; filename/content непустые; caption — подпись.
+        @post Документ отправлен; при ошибке API/сети или отсутствии метода — WARN без падения
+              (фолбэк: текст со ссылкой уже отправлен).
+        @param chat_id Чат Telegram.
+        @param filename Имя файла.
+        @param content Байты файла.
+        @param caption Подпись к документу.
+        @return None
+        @belief [INVARIANT] ошибка отправки файла не роняет сборку/экспорт профиля.
+        """
+        send_document = getattr(self._client, "send_document", None)
+        if not callable(send_document):
+            return
+        try:
+            await send_document(chat_id, filename, content, caption=caption)
+        except TgApiError as exc:
+            _LOG.warning(
+                block(
+                    "tg_router",
+                    "_send_file_attachment",
+                    "WARN",
+                    f"document send failed status={exc.status} bytes={len(content)}",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — фолбэк на текст со ссылкой
+            _LOG.warning(
+                block(
+                    "tg_router",
+                    "_send_file_attachment",
+                    "WARN",
+                    f"{type(exc).__name__} bytes={len(content)}",
+                )
+            )
 
     async def _send_messages(self, chat_id: int, messages: list[UiMessage]) -> None:
         """
@@ -268,7 +323,7 @@ class TgUpdateRouter:
             return None
         return chat_id, data, callback_id
 
-    async def _apply(self, session: Any, result: Any, chat_hash: str) -> tuple[str, str | None]:
+    async def _apply(self, session: Any, result: Any, chat_hash: str) -> tuple[str, BuildOutcome | None]:
         """
         @contract Применяет намерения движка к БД (состояние, согласие, организация, ответы, профиль).
         @pre result получен из engine.handle_text.
@@ -277,7 +332,7 @@ class TgUpdateRouter:
         @param session Снимок сессии.
         @param result DialogResult.
         @param chat_hash HMAC-псевдоним чата (ключ профиля).
-        @return (итоговое состояние сессии, текст-итог сборки либо None).
+        @return (итоговое состояние сессии, BuildOutcome сборки либо None).
         @belief [INVARIANT] порядок применения совпадает с MAX-роутером.
         @belief [INVARIANT: build_idempotent] повторное подтверждение не запускает вторую сборку.
         """

@@ -1,8 +1,11 @@
 # MODULE: core.docgen.zip_builder
-# PURPOSE: Оркестрация сборки комплекта (B6): реестр + рендер + README + ZIP в var/builds с TTL 15 мин.
-# CONTRACT: build() рендерит все docx в память; при нехватке шаблона/плейсхолдера поднимает
-#           BuildFailed(missing=[...]) и не создаёт частичный ZIP. Токен выдачи случайный >=128 бит;
-#           в БД и имя файла — только sha256(token). download(token) одноразовый, с проверкой TTL.
+# PURPOSE: Оркестрация сборки комплекта (B6): реестр + рендер + README + ZIP в var/builds с TTL 15 мин
+#          + чистая сборка в память render_zip_bytes() для приложения/API (без БД и файлов).
+# CONTRACT: render_zip_bytes() — тот же путь рендера без побочных эффектов (ни БД, ни диска, ни токенов);
+#           build() = render_zip_bytes() + TTL-хранилище + одноразовая ссылка. При нехватке шаблона/
+#           плейсхолдера поднимается BuildFailed(missing=[...]) и частичный ZIP не создаётся. Токен
+#           выдачи случайный >=128 бит; в БД и имя файла — только sha256(token). download(token)
+#           одноразовый, с проверкой TTL.
 # DEPENDENCIES: app.core.docgen.{registry,render}, app.core.tariffs, app.db.repositories, stdlib
 # GRACE-MARKUP: v21.0
 """Сборка и выдача ZIP: TTL-хранилище, одноразовая ссылка /d/{token}, дисклеймер в README."""
@@ -13,19 +16,20 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import sqlite3
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Final, Mapping
+from typing import Any, Final, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from docx.opc.exceptions import PackageNotFoundError
 
 from app.config import Settings
-from app.core.docgen.registry import TemplateRegistry, load_docset_config
+from app.core.docgen.registry import TemplateEntry, TemplateRegistry, load_docset_config
 from app.core.docgen.render import BuildFailed, load_labels, os_label, render_docx, resolve_values
 from app.core.log import block, get_logger
 from app.core.svg.llm import request_suggestion
@@ -56,6 +60,49 @@ DISCLAIMER: Final[str] = (
 )
 _PRICE_SKU: Final[str] = "package_once"
 _ALLOWED_LLM_HOSTS: Final[frozenset[str]] = frozenset({"openrouter.ai", "api.arena.ai"})
+_TRANSLIT = str.maketrans(
+    {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+        "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+        "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts",
+        "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu",
+        "я": "ya",
+    }
+)
+
+
+def _org_slug(org: Mapping[str, Any] | None) -> str:
+    """
+    @contract ASCII-слаг организации для имени файла ZIP: garant-docs-<org-short>-<YYYYMMDD>.zip.
+    @pre org — публичные реквизиты (name_short/name_full/inn/ogrn), может быть пустым.
+    @post Возвращает непустую строку [a-z0-9-] длиной ≤24; кириллица транслитерируется.
+    @param org Публичные реквизиты организации.
+    @return str
+    @belief [INVARIANT] имя файла не содержит пробелов/кавычек/кириллицы (совместимо с MAX/TG/HTTP).
+    """
+    source = ""
+    if org:
+        source = str(org.get("name_short") or org.get("name_full") or org.get("inn") or "")
+    ascii_text = source.lower().translate(_TRANSLIT)
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")[:24].strip("-")
+    if not slug and org:
+        digits = re.sub(r"[^0-9]", "", str(org.get("inn") or org.get("ogrn") or ""))
+        slug = digits[:16]
+    return slug or "org"
+
+
+def build_artifact_filename(org: Mapping[str, Any] | None, day: datetime | None = None) -> str:
+    """
+    @contract Имя ZIP-файла комплекта: garant-docs-<org-short>-<YYYYMMDD>.zip.
+    @pre org — публичные реквизиты; day — момент сборки (None -> сейчас UTC).
+    @post Возвращает имя файла без пути (≤ 60 символов, только ASCII).
+    @param org Публичные реквизиты организации.
+    @param day Момент сборки (UTC).
+    @return str
+    @belief [INVARIANT] имя файла пригодно для Content-Disposition без RFC 5987-кодирования.
+    """
+    moment = day or datetime.now(UTC)
+    return f"garant-docs-{_org_slug(org)}-{moment.strftime('%Y%m%d')}.zip"
 
 
 def _llm_host_allowed(url: str) -> bool:
@@ -105,6 +152,27 @@ class BuildResult:
     zip_sha256: str
     archive: str
     has_schema: bool = False
+    zip_content: bytes = b""
+    os_text: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RenderResult:
+    """
+    @class RenderResult
+    @contract Итог чистой сборки ZIP в памяти (без БД, диска, токенов и одноразовых ссылок).
+    @dependencies нет
+    @grace-markup v21.0
+    """
+
+    zip_bytes: bytes
+    documents: int
+    codes: tuple[str, ...]
+    warnings: tuple[str, ...]
+    unfilled: tuple[str, ...]
+    os_text: str
+    has_schema: bool
+    archive_filename: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,34 +218,76 @@ class DocGenService:
         return self._builds_dir
 
     # --- сборка -----------------------------------------------------------
-    def build(
+    def render_zip_bytes(
         self,
-        *,
         org: Mapping[str, Any] | None,
         answers: Mapping[str, str] | None,
-        subject_kind: str = "session",
-        subject_id: str = "",
         now: datetime | None = None,
-    ) -> BuildResult:
+    ) -> RenderResult:
         """
-        @contract Собирает комплект документов и кладёт ZIP в TTL-хранилище.
-        @pre org — публичные реквизиты (confirm org обязателен); answers — allowlist-ответы анкеты.
-        @post Коды комплекта выбраны по org_type и answers.os (win* -> D03+D04; linux/astra ->
-              D11+D04; mixed -> D03+D11+D04; нет os -> windows); все ready-шаблоны отрендерены,
-              ZIP записан атомарно, строка builds создана, в аудит добавлен факт build_created.
+        @contract Чистая сборка комплекта в память: docx + schema.svg + README.txt -> ZIP-байты.
+        @pre org — публичные реквизиты; answers — allowlist-ответы анкеты (org_type задаёт docset,
+             os — вариант протокола ЕТК); ни БД, ни каталог сборок не требуются.
+        @post Тот же путь, что и в build(): codes_for -> registry.select -> resolve_values ->
+              render_docx -> build_schema_svg (детерминированная при выключенном LLM; исключение ->
+              warning svg_failed) -> _pack_zip. Побочных эффектов нет: строки БД, файлы и токены
+              не создаются.
         @param org Публичные реквизиты организации.
-        @param answers Ответы анкеты (org_type задаёт базовый docset, os — вариант протокола ЕТК).
-        @param subject_kind session | client.
-        @param subject_id Идентификатор сессии/профиля.
-        @param now Момент сборки (для тестов; None -> сейчас).
-        @return BuildResult
+        @param answers Ответы анкеты.
+        @param now Момент сборки (для тестов; None -> сейчас UTC).
+        @return RenderResult (zip_bytes, documents, codes, warnings, unfilled, os_text, has_schema,
+                archive_filename).
         @throws BuildFailed если тип организации неизвестен, нет ready-шаблонов, файл шаблона
                 отсутствует, остался неизвестный или обязательный незаполненный плейсхолдер.
-        @belief [INVARIANT: no_partial_zip] при любой нехватке ZIP не создаётся и строка builds не пишется.
-        @belief [INVARIANT: token_hash_only] открытый токен не сохраняется в БД/логах — только sha256.
+        @belief [INVARIANT: no_partial_zip] при любой нехватке BuildFailed, ZIP не формируется.
+        @belief [INVARIANT: pure_render] вызов не пишет в БД, не создаёт файлов и токенов.
         """
         moment = now or _now()
-        self.purge_expired()
+        org_type, os_text, entries, warnings, values, answers_map = self._prepare_build(org, answers, moment)
+        rendered, missing, unfilled = self._render_entries(entries, values)
+        if missing:
+            raise BuildFailed(missing)
+        warnings_final = list(warnings)
+        schema_svg = self._schema_or_warning(org or {}, answers_map, warnings_final)
+        warnings_tuple = tuple(warnings_final)
+        unfilled_sorted = tuple(sorted(unfilled))
+        zip_bytes = self._pack_zip(
+            rendered,
+            org_type,
+            warnings_tuple,
+            unfilled_sorted,
+            moment,
+            schema_svg=schema_svg,
+            os_text=os_text,
+        )
+        return RenderResult(
+            zip_bytes=zip_bytes,
+            documents=len(rendered),
+            codes=tuple(entry.code for entry in entries),
+            warnings=warnings_tuple,
+            unfilled=unfilled_sorted,
+            os_text=os_text,
+            has_schema=schema_svg is not None,
+            archive_filename=build_artifact_filename(org or {}, moment),
+        )
+
+    def _prepare_build(
+        self,
+        org: Mapping[str, Any] | None,
+        answers: Mapping[str, str] | None,
+        moment: datetime,
+    ) -> tuple[str, str, tuple[TemplateEntry, ...], tuple[str, ...], dict[str, str], dict[str, str]]:
+        """
+        @contract Подбирает комплект, подписи и карту значений для рендера (без рендера и записи).
+        @pre org — публичные реквизиты; answers — allowlist-ответы; moment — момент сборки.
+        @post Возвращает (org_type, os_text, entries, warnings, values, answers_map).
+        @param org Публичные реквизиты организации.
+        @param answers Ответы анкеты.
+        @param moment Момент сборки.
+        @return tuple[str, str, tuple[TemplateEntry, ...], tuple[str, ...], dict[str, str], dict[str, str]]
+        @throws BuildFailed если тип организации неизвестен или нет ни одного ready-шаблона.
+        @belief [INVARIANT] цена берётся только из tariffs.yaml (package_once), не выдумывается.
+        """
         answers_map = {str(key): str(value) for key, value in (answers or {}).items()}
         org_type = str(answers_map.get("org_type") or "").strip()
         os_value = str(answers_map.get("os") or "").strip()
@@ -195,6 +305,21 @@ class DocGenService:
             today=moment.date(),
             labels=self._labels,
         )
+        return org_type, os_text, entries, warnings, values, answers_map
+
+    def _render_entries(
+        self, entries: Sequence[TemplateEntry], values: Mapping[str, str]
+    ) -> tuple[list[tuple[str, bytes]], list[str], set[str]]:
+        """
+        @contract Рендерит все ready-шаблоны комплекта в память.
+        @pre entries — непустой список записей реестра; values — карта значений из resolve_values.
+        @post Возвращает (rendered, missing, unfilled): missing непусто, если шаблон недоступен
+              или остались неизвестные/обязательные плейсхолдеры (ZIP тогда не собирается).
+        @param entries Записи реестра (code, file, title).
+        @param values Карта значений плейсхолдеров.
+        @return tuple[list[tuple[str, bytes]], list[str], set[str]]
+        @belief [INVARIANT: no_partial_zip] любая нехватка попадает в missing -> BuildFailed.
+        """
         rendered: list[tuple[str, bytes]] = []
         missing: list[str] = []
         unfilled: set[str] = set()
@@ -210,26 +335,59 @@ class DocGenService:
             missing.extend(outcome.missing_required)
             unfilled.update(outcome.unfilled)
             rendered.append((file_name, outcome.content))
-        if missing:
-            raise BuildFailed(missing)
-        warnings_final = list(warnings)
-        schema_svg: str | None = None
+        return rendered, missing, unfilled
+
+    def _schema_or_warning(
+        self, org: Mapping[str, Any], answers: Mapping[str, str], warnings_final: list[str]
+    ) -> str | None:
+        """
+        @contract Строит SVG-схему; при исключении деградирует до warning svg_failed без схемы.
+        @pre org/answers — публичные данные; warnings_final — изменяемый список предупреждений сборки.
+        @post Возвращает SVG либо None (в warnings_final добавлено 'svg_failed'); сборка не падает.
+        @param org Публичные реквизиты организации.
+        @param answers Ответы анкеты.
+        @param warnings_final Накопитель предупреждений (мутируется).
+        @return str | None
+        @belief [INVARIANT] сбой схемы никогда не роняет сборку комплекта документов.
+        """
         try:
-            schema_svg = self.build_schema_svg(org or {}, answers_map)
+            return self.build_schema_svg(org, answers)
         except Exception as exc:  # noqa: BLE001 — схема не должна ронять сборку комплекта
             _LOG.warning(block("core.docgen", "build", "WARN", f"svg_failed {type(exc).__name__}"))
             warnings_final.append("svg_failed")
-        warnings_tuple = tuple(warnings_final)
-        unfilled_sorted = tuple(sorted(unfilled))
-        zip_bytes = self._pack_zip(
-            rendered,
-            org_type,
-            warnings_tuple,
-            unfilled_sorted,
-            moment,
-            schema_svg=schema_svg,
-            os_text=os_text,
-        )
+            return None
+
+    def build(
+        self,
+        *,
+        org: Mapping[str, Any] | None,
+        answers: Mapping[str, str] | None,
+        subject_kind: str = "session",
+        subject_id: str = "",
+        now: datetime | None = None,
+    ) -> BuildResult:
+        """
+        @contract Собирает комплект документов и кладёт ZIP в TTL-хранилище.
+        @pre org — публичные реквизиты (confirm org обязателен); answers — allowlist-ответы анкеты.
+        @post Коды комплекта выбраны по org_type и answers.os (win* -> D03+D04; linux/astra ->
+              D11+D04; mixed -> D03+D11+D04; нет os -> windows); все ready-шаблоны отрендерены
+              через render_zip_bytes(), ZIP записан атомарно, строка builds создана,
+              в аудит добавлен факт build_created.
+        @param org Публичные реквизиты организации.
+        @param answers Ответы анкеты (org_type задаёт базовый docset, os — вариант протокола ЕТК).
+        @param subject_kind session | client.
+        @param subject_id Идентификатор сессии/профиля.
+        @param now Момент сборки (для тестов; None -> сейчас).
+        @return BuildResult
+        @throws BuildFailed если тип организации неизвестен, нет ready-шаблонов, файл шаблона
+                отсутствует, остался неизвестный или обязательный незаполненный плейсхолдер.
+        @belief [INVARIANT: no_partial_zip] при любой нехватке ZIP не создаётся и строка builds не пишется.
+        @belief [INVARIANT: token_hash_only] открытый токен не сохраняется в БД/логах — только sha256.
+        """
+        moment = now or _now()
+        self.purge_expired()
+        render = self.render_zip_bytes(org, answers, moment)
+        zip_bytes = render.zip_bytes
         zip_sha = hashlib.sha256(zip_bytes).hexdigest()
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -237,26 +395,25 @@ class DocGenService:
         ttl = max(1, int(self._settings.build_ttl_s))
         expires_at = _iso(moment + timedelta(seconds=ttl))
         created_at = _iso(moment)
-        ready_codes = tuple(entry.code for entry in entries)
         self._repo.create_build(
             token_hash=token_hash,
             subject_kind=subject_kind,
             subject_id=subject_id,
             archive=ARCHIVE_NAME,
             sha256=zip_sha,
-            docs_count=len(rendered),
+            docs_count=render.documents,
             size_bytes=len(zip_bytes),
             created_at=created_at,
             expires_at=expires_at,
-            warnings_json=json.dumps(list(warnings_tuple), ensure_ascii=False),
+            warnings_json=json.dumps(list(render.warnings), ensure_ascii=False),
         )
         self._repo.audit(
             "build_created",
             token_hash,
             {
-                "documents": len(rendered),
-                "warnings": len(warnings_tuple),
-                "schema": schema_svg is not None,
+                "documents": render.documents,
+                "warnings": len(render.warnings),
+                "schema": render.has_schema,
                 "size_bytes": len(zip_bytes),
             },
         )
@@ -265,23 +422,25 @@ class DocGenService:
                 "core.docgen",
                 "build",
                 "END",
-                f"docs={len(rendered)} warnings={len(warnings_tuple)} unfilled={len(unfilled_sorted)} "
-                f"schema={schema_svg is not None} token={token_hash[:8]}",
+                f"docs={render.documents} warnings={len(render.warnings)} unfilled={len(render.unfilled)} "
+                f"schema={render.has_schema} token={token_hash[:8]}",
             )
         )
         return BuildResult(
             token=token,
             token_hash=token_hash,
             url=self._build_url(token),
-            documents=len(rendered),
-            codes=ready_codes,
-            warnings=warnings_tuple,
-            unfilled=unfilled_sorted,
+            documents=render.documents,
+            codes=render.codes,
+            warnings=render.warnings,
+            unfilled=render.unfilled,
             expires_at=expires_at,
             expires_in_s=ttl,
             zip_sha256=zip_sha,
             archive=ARCHIVE_NAME,
-            has_schema=schema_svg is not None,
+            has_schema=render.has_schema,
+            zip_content=zip_bytes,
+            os_text=render.os_text,
         )
 
     def build_schema_svg(self, org: Mapping[str, Any] | None, answers: Mapping[str, str] | None) -> str:
