@@ -1,0 +1,25 @@
+{
+  "_comment": "B6/B9/v3: маппинг «тип организации -> коды документов» из templates_clean/REGISTRY.yaml. Метки комплекта (docs) остаются в 152_ord.json; здесь только коды. D09 (приказ ФРДО) — ready, только для образовательных типов (school/college/university/dpo), у commercial не включается. D10 — сервисные юртексты (consent_v2/политика/уведомление в legal/), в клиентский ZIP не входит; клиентская политика — отдельный POL-01 в бэклоге. v3: os_sets/os_rules — выбор протокола ЕТК по ответу os (win7/win10/win11 -> windows: D03+D04; linux/astra -> linux: D11+D04; mixed -> mixed: D03+D11+D04; os отсутствует/неизвестен -> os_default=windows). map остаётся базовым (обратная совместимость load_docset_map); коды из os_sets заменяют D03/D04 в map на позиции первого OS-кода.",
+  "version": 3,
+  "map": {
+    "school": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09"],
+    "college": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09"],
+    "university": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09"],
+    "dpo": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09"],
+    "commercial": ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08"]
+  },
+  "os_rules": {
+    "win7": "windows",
+    "win10": "windows",
+    "win11": "windows",
+    "linux": "linux",
+    "astra": "linux",
+    "mixed": "mixed"
+  },
+  "os_default": "windows",
+  "os_sets": {
+    "windows": ["D03", "D04"],
+    "linux": ["D11", "D04"],
+    "mixed": ["D03", "D11", "D04"]
+  }
+}

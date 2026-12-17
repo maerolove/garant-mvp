@@ -1,0 +1,169 @@
+# MODULE: TemplatesCleanRegistry
+# Реестр канонических шаблонов GARANT MVP (генерируется tools/sanitize_templates.py).
+# placeholders — строки вида "{{ORG}}"; читать yaml.safe_load().
+# version: 1
+templates:
+- code: D01
+  title: Приказ о проведении ЕТК и обеспечении безопасности ПДн (152-ФЗ)
+  source: Приказ о ЕТК НАВИГАТО 152фз.docx
+  file: D01_prikaz_etk_152fz.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ORG_SHORT}}'
+  - '{{ORG}}'
+  notes: Бланк приказа ЕТК (ПП РФ №1119, приказ ФСТЭК №21). Реквизиты организации и ФИО — плейсхолдеры; НПА-ссылки сохранены дословно.
+- code: D02
+  title: Приказ о проведении ежегодного технического контроля (ПП РФ №825, ФИС ФРДО)
+  source: Приказ о проведение ежегодного технического контроля.docx
+  file: D02_prikaz_etk_yearly.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{DATE}}'
+  - '{{ORG_SHORT}}'
+  - '{{ORG}}'
+  notes: Вариант приказа ЕТК с формулировками по ПП РФ №825 и ФИС ФРДО. Пустые места ([ФИО полностью], [Должность]) сохранены как есть.
+- code: D03
+  title: Протокол ежегодного технического контроля АРМ
+  source: Текучка/Протокол ЕТК новый  258.docx
+  file: D03_protokol_etk_arm.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ADDR}}'
+  - '{{ARM_LIST}}'
+  - '{{DATE}}'
+  - '{{DOC_NO}}'
+  - '{{FIO}}'
+  - '{{LICENSE_NO}}'
+  - '{{ORG_SHORT}}'
+  - '{{ORG}}'
+  - '{{OS_LIST}}'
+  - '{{SERIAL_NO}}'
+  - '{{SITE}}'
+  notes: Основной шаблон протокола ЕТК по АРМ (Windows-вариант; ОС подставляется {{OS_LIST}}). Обезличены организация, адрес, ФИО членов комиссии, даты и заводские/лицензионные номера; перечень АРМ — плейсхолдер
+    {{ARM_LIST}}.
+- code: D04
+  title: Комплект организационно-распорядительной документации (ОРД)
+  source: Текучка/Шаблон ОРД новый.docx
+  file: D04_ord_komplekt.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ADDR}}'
+  - '{{ARM_LIST}}'
+  - '{{DATE}}'
+  - '{{DOC_NO}}'
+  - '{{FIO}}'
+  - '{{ORG_ID}}'
+  - '{{ORG_SHORT}}'
+  - '{{ORG}}'
+  - '{{OS_LIST}}'
+  - '{{SITE}}'
+  notes: 'Шаблон уже на 1C-полях: {CompanyRequisite...} переведены в {{ORG}}/{{ORG_SHORT}}/{{FIO}}/{{ADDR}}/{{DATE}}/{{DOC_NO}}. Организация-партнёр ИСПДн обезличена как {{ORG}}. OS-нейтральный: ОС — {{OS_LIST}},
+    перечень АРМ — {{ARM_LIST}} (Windows и Linux).'
+- code: D05
+  title: Коммерческое предложение на ЕТК АРМ
+  source: Текучка/КП ЕТК 15.docx
+  file: D05_kp_etk.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{EMAIL}}'
+  - '{{FIO}}'
+  - '{{ORG}}'
+  - '{{PHONE}}'
+  - '{{PRICE}}'
+  - '{{SITE}}'
+  notes: 'Цены и реквизиты Исполнителя заменены плейсхолдерами: цифры в КП должны приходить из tariffs.yaml, а не из шаблона.'
+- code: D06
+  title: Договор на услуги по ИСПДн / отчётности ФИС ФРДО со спецификацией
+  source: Текучка/Договор ФРДО Госуслуги C87S.docx
+  file: D06_dogovor_uslug.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ADDR}}'
+  - '{{DATE}}'
+  - '{{EMAIL}}'
+  - '{{FIO}}'
+  - '{{INN}}'
+  - '{{KPP}}'
+  - '{{OGRN}}'
+  - '{{ORG}}'
+  - '{{PHONE}}'
+  - '{{PRICE}}'
+  - '{{SITE}}'
+  notes: Обезличены обе стороны (Исполнитель/Заказчик), банковские реквизиты, ФИО подписантов, суммы, номер и дата договора. Юридические формулировки и НПА не менялись.
+- code: D07
+  title: 'Памятка: перечень НПА и организационно-технических мероприятий'
+  source: НПА и описания.docx
+  file: D07_pamyatka_npa.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{DATE}}'
+  - '{{DOC_NO}}'
+  notes: Справочный материал без реквизитов клиента; используется как приложение к комплекту и как источник для legal/npa_registry.yaml.
+- code: D08
+  title: Протокол периодического контроля (обследование АРМ)
+  source: Текучка/Протокол контроля 09.06.26.docx
+  file: D08_protokol_period_kontrolya.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ADDR}}'
+  - '{{DATE}}'
+  - '{{DOC_NO}}'
+  - '{{FIO}}'
+  - '{{KPP}}'
+  - '{{ORG}}'
+  notes: Альтернативный протокол (периодический контроль АРМ). Обезличены организация, адреса, ФИО, номера оборудования; состав АРМ требует {{ARM_LIST}} при сборке.
+- code: D09
+  title: Приказ о назначении ответственного за внесение данных в ФИС ФРДО
+  source: null
+  file: D09_prikaz_frdo.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ADDR}}'
+  - '{{CITY}}'
+  - '{{DATE}}'
+  - '{{DOC_NO}}'
+  - '{{EMAIL}}'
+  - '{{FIO}}'
+  - '{{INN}}'
+  - '{{KPP}}'
+  - '{{OGRN}}'
+  - '{{ORG_SHORT}}'
+  - '{{ORG}}'
+  notes: Черновик на утверждение владельца/юриста; НПА помечены к сверке (проверить). Файл собран из markdown-черновика аналитика (tools/build_d09_template.py); готовый D09 санитайзер не перезаписывает
+    — только проверяет остатки и плейсхолдеры.
+- code: D10
+  title: Согласие на обработку данных (consent_v2) / политика / уведомление — сервисные тексты
+  source: null
+  file: null
+  version: 1
+  status: service
+  placeholders: []
+  notes: 'НЕ клиентский документ: сервисные юртексты вынесены в legal/ (consent_v2.md, privacy_policy.md, notice.md) и в клиентский ZIP не входят; клиентская политика — отдельный документ POL-01 (бэклог).'
+- code: D11
+  title: Протокол ЕТК по АРМ (Linux / РЕД ОС)
+  source: linux_src/D11_protokol_etk_linux_src.docx
+  file: D11_protokol_etk_arm_linux.docx
+  version: 1
+  status: ready
+  placeholders:
+  - '{{ADDR}}'
+  - '{{ARM_LIST}}'
+  - '{{DATE}}'
+  - '{{DOC_NO}}'
+  - '{{FIO}}'
+  - '{{LICENSE_NO}}'
+  - '{{ORG_SHORT}}'
+  - '{{ORG}}'
+  - '{{OS_LIST}}'
+  - '{{SERIAL_NO}}'
+  - '{{SITE}}'
+  notes: Linux-вариант из протокола 265 (РЕД ОС/Linux, ViPNet SafeBoot/Client for Linux, Dr.Web). ОС — {{OS_LIST}}, перечень АРМ — {{ARM_LIST}}; НПА/сертификаты проверить.

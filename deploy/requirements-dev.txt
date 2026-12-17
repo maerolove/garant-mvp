@@ -1,0 +1,8 @@
+# MODULE: deploy/requirements-dev.txt
+# PURPOSE: Dev/CI-зависимости garant-mvp (тесты, линтер, сложность). На прод-сервер не ставятся.
+# CONTRACT: подключает прод-зависимости и добавляет инструменты проверки.
+# GRACE-MARKUP: v21.0
+-r requirements.txt
+pytest==9.1.1
+flake8==7.3.0
+radon==6.0.1

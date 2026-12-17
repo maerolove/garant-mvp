@@ -1,0 +1,10 @@
+﻿.env
+*.env
+__pycache__/
+*.pyc
+var/
+venv/
+.pytest_cache/
+deploy/dist/
+templates_docx/
+*.log

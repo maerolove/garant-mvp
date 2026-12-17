@@ -1,0 +1,13 @@
+# MODULE: deploy/requirements.txt
+# PURPOSE: Прод-зависимости garant-mvp (зафиксированы версии, проверенные локально 15.12.2026).
+# CONTRACT: только реально импортируемые пакеты; секретов и dev-инструментов здесь нет.
+# GRACE-MARKUP: v21.0
+cryptography==46.0.5
+fastapi==0.139.0
+httpx==0.28.1
+pydantic==2.12.5
+pydantic-settings==2.13.1
+python-docx==1.2.0
+python-multipart==0.0.22
+PyYAML==6.0.3
+uvicorn==0.41.0

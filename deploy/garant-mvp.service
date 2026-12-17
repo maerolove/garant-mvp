@@ -1,0 +1,32 @@
+# MODULE: deploy/garant-mvp.service
+# PURPOSE: systemd-юнит ботов GARANT MVP (MAX + Telegram, long polling через app.run_bots).
+# CONTRACT: прод-режим = polling; uvicorn-веб отдаёт только локальные /healthz,/readyz,/d/{token},/documents/*.
+#           EnvironmentFile=/opt/garant_mvp/.env (права 600, владелец user); секреты в юните не хранятся.
+# GRACE-MARKUP: v21.0
+
+[Unit]
+Description=GARANT MVP bots (MAX + Telegram long polling)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user
+Group=user
+WorkingDirectory=/opt/garant_mvp
+EnvironmentFile=/opt/garant_mvp/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/garant_mvp/.venv/bin/python -m app.run_bots
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGINT
+MemoryMax=600M
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=garant-mvp
+
+[Install]
+WantedBy=multi-user.target

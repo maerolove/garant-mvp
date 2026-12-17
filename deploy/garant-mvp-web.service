@@ -1,0 +1,31 @@
+# MODULE: deploy/garant-mvp-web.service
+# PURPOSE: systemd-юнит локального HTTP-API GARANT MVP (uvicorn на 127.0.0.1:8106: /d/{token}, /documents/*).
+# CONTRACT: слушает только loopback (наружу — через nginx/туннель позже); тот же .env и БД, что у ботов.
+# GRACE-MARKUP: v21.0
+
+[Unit]
+Description=GARANT MVP web API (uvicorn 127.0.0.1:8106)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user
+Group=user
+WorkingDirectory=/opt/garant_mvp
+EnvironmentFile=/opt/garant_mvp/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/garant_mvp/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8106 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGINT
+MemoryMax=300M
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=garant-mvp-web
+
+[Install]
+WantedBy=multi-user.target
